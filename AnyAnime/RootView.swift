@@ -1,4 +1,33 @@
 import SwiftUI
+import UIKit
+
+@MainActor
+private enum ScreenMetrics {
+    static var topSafeArea: CGFloat {
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)
+            ?? UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap(\.windows)
+                .first
+        guard let window else { return 48 }
+        return max(window.safeAreaInsets.top, 12)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func hideNavigationChrome() -> some View {
+        if #available(iOS 16.0, *) {
+            self.toolbar(.hidden, for: .navigationBar)
+                .navigationBarHidden(true)
+        } else {
+            self.navigationBarHidden(true)
+        }
+    }
+}
 
 /// Library selection is independent of the existing anime/movie provider IDs.
 enum AppLibrary: String, CaseIterable, Identifiable {
@@ -171,7 +200,7 @@ struct RootView: View {
                 .tabItem { Label("Thể loại", systemImage: "square.grid.2x2.fill") }
                 .tag(2)
 
-            if service.source == .anime {
+            if service.source == .anime || service.source == .miruro {
                 NavigationView { AnimeScheduleView() }
                     .navigationViewStyle(.stack)
                     .tabItem { Label("Lịch chiếu", systemImage: "calendar") }
@@ -269,7 +298,9 @@ struct HomeView: View {
     }
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .top) {
+            Color.anpinimeBackground.ignoresSafeArea()
+
             if service.homeSections.isEmpty && service.homeLoading {
                 LoadingView(text: "Đang tải danh sách \(service.contentName)…")
             } else if service.homeSections.isEmpty {
@@ -310,55 +341,70 @@ struct HomeView: View {
                 .refreshable { await service.loadHome(forceDomainRefresh: true) }
                 .ignoresSafeArea(edges: .top)
             }
+
+            LinearGradient(
+                colors: [Color.anpinimeBackground.opacity(0.62), .clear],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: ScreenMetrics.topSafeArea + 58)
+            .allowsHitTesting(false)
+
+            homeTopBar
+                .padding(.horizontal, 16)
+                .padding(.top, ScreenMetrics.topSafeArea + 4)
+                .transaction { $0.animation = nil }
         }
-        .background(Color.anpinimeBackground.ignoresSafeArea())
-        .navigationBarHidden(true)
-        .overlay(alignment: .top) {
-            HStack {
-                HStack(spacing: 10) {
-                    Button { onChooseLibrary?() } label: {
-                        AnPinimeWordmark(size: 21, showShadow: true)
-                            .padding(.vertical, 4)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Đổi thư viện")
-                    let sources: [ContentSource] = service.source.isMovie ? [.film4k, .aether, .kkphim] : [.anime, .miruro]
-                    Menu {
-                        ForEach(sources) { source in
-                            Button { service.selectSource(source) } label: {
-                                Label(source.title, systemImage: source == service.source ? "checkmark.circle.fill" : "circle")
-                            }
-                            .accessibilityIdentifier((service.source.isMovie ? "movie" : "anime") + ".source." + source.rawValue)
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(Color.anpinimeAccent)
-                                .frame(width: 6, height: 6)
-                            Text(service.source.title)
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.anpinimeWordmarkWhite)
-                            Image(systemName: "chevron.down")
-                                .font(.caption2)
-                                .foregroundColor(.anpinimeTextSecondary)
-                        }
-                        .padding(.horizontal, 11).padding(.vertical, 8).cinemaGlass(cornerRadius: 16, interactive: true)
-                    }
-                    .accessibilityIdentifier(service.source.isMovie ? "movie.source.choose" : "anime.source.choose")
-                    .accessibilityLabel(service.source.isMovie ? "Nguồn phim" : "Nguồn anime")
-                    .accessibilityValue(service.source.title)
-                }
-                Spacer()
-                if service.source == .anime {
-                    NavigationLink(destination: AnimeScheduleView()) { Image(systemName: "calendar").frame(width: 42, height: 42) }
-                        .accessibilityLabel("Lịch chiếu anime")
-                }
-            }
-            .padding(.horizontal, 16).padding(.top, 6)
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .ignoresSafeArea(edges: .top)
+        .hideNavigationChrome()
         .task(id: service.source) {
             if service.homeSections.isEmpty { await service.loadHome() }
         }
+    }
+
+    private var homeTopBar: some View {
+        HStack {
+            HStack(spacing: 10) {
+                Button { onChooseLibrary?() } label: {
+                    AnPinimeWordmark(size: 21, showShadow: true)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Đổi thư viện")
+                let sources: [ContentSource] = service.source.isMovie ? [.film4k, .aether, .kkphim] : [.anime, .miruro]
+                Menu {
+                    ForEach(sources) { source in
+                        Button { service.selectSource(source) } label: {
+                            Label(source.title, systemImage: source == service.source ? "checkmark.circle.fill" : "circle")
+                        }
+                        .accessibilityIdentifier((service.source.isMovie ? "movie" : "anime") + ".source." + source.rawValue)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Color.anpinimeAccent)
+                            .frame(width: 6, height: 6)
+                        Text(service.source.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.anpinimeWordmarkWhite)
+                        Image(systemName: "chevron.down")
+                            .font(.caption2)
+                            .foregroundColor(.anpinimeTextSecondary)
+                    }
+                    .padding(.horizontal, 11).padding(.vertical, 8).cinemaGlass(cornerRadius: 16, interactive: true)
+                }
+                .accessibilityIdentifier(service.source.isMovie ? "movie.source.choose" : "anime.source.choose")
+                .accessibilityLabel(service.source.isMovie ? "Nguồn phim" : "Nguồn anime")
+                .accessibilityValue(service.source.title)
+            }
+            Spacer()
+            if service.source == .anime || service.source == .miruro {
+                NavigationLink(destination: AnimeScheduleView()) { Image(systemName: "calendar").frame(width: 42, height: 42) }
+                    .accessibilityLabel("Lịch chiếu anime")
+            }
+        }
+        .frame(height: 42)
     }
 }
 

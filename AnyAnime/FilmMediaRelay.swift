@@ -28,6 +28,7 @@ final class FilmMediaRelay {
     private var ready: CheckedContinuation<Void, Error>?
     private var urls: [String: URL] = [:]
     private var identifiers: [URL: String] = [:]
+    private var syntheticManifests: [String: (text: String, baseURL: URL)] = [:]
     private var connections: [UUID: NWConnection] = [:]
     private var requests: [UUID: Task<Void, Never>] = [:]
     private let mediaCache = NSCache<NSURL, NSData>()
@@ -49,6 +50,19 @@ final class FilmMediaRelay {
     }
 
     func start(_ url: URL) async throws -> URL {
+        try await startListenerIfNeeded()
+        return localURL(url, hint: "m3u8")
+    }
+
+    func start(manifest: String, baseURL: URL) async throws -> URL {
+        try await startListenerIfNeeded()
+        let key = "\(secret)/manifest.m3u8"
+        syntheticManifests[key] = (manifest, baseURL)
+        return endpoint!.appendingPathComponent(key)
+    }
+
+    private func startListenerIfNeeded() async throws {
+        if endpoint != nil { return }
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let listener = try NWListener(using: parameters)
@@ -75,7 +89,6 @@ final class FilmMediaRelay {
             listener.start(queue: queue)
         }
         try Task.checkCancellation()
-        return localURL(url)
     }
 
     func stop() {
@@ -87,13 +100,18 @@ final class FilmMediaRelay {
         connections.removeAll()
         session.invalidateAndCancel()
         mediaCache.removeAllObjects()
-        urls.removeAll(); identifiers.removeAll()
+        urls.removeAll(); identifiers.removeAll(); syntheticManifests.removeAll()
     }
 
-    private func localURL(_ url: URL) -> URL {
+    private func localURL(_ url: URL, hint: String? = nil) -> URL {
         if let key = identifiers[url] { return endpoint!.appendingPathComponent(key) }
-        let suffix = preserveMediaExtensions ? Phim4KRelayNaming.suffix(for: url, transportStreamEnvelope: transportStreamEnvelope)
+        var suffix = preserveMediaExtensions ? Phim4KRelayNaming.suffix(for: url, transportStreamEnvelope: transportStreamEnvelope)
             : (url.pathExtension == "m3u8" || url.path.hasSuffix("/stream/hls") ? "m3u8" : "bin")
+        if hint == "m3u8" && suffix != "m3u8" {
+            suffix = "m3u8"
+        } else if transportStreamEnvelope, let hint, suffix == "bin" {
+            suffix = hint
+        }
         let key = "\(secret)/\(UUID().uuidString).\(suffix)"
         identifiers[url] = key; urls[key] = url
         return endpoint!.appendingPathComponent(key)
@@ -129,8 +147,19 @@ final class FilmMediaRelay {
     private func serve(_ header: String, id: UUID) async {
         let lines = header.components(separatedBy: "\r\n")
         let parts = (lines.first ?? "").split(separator: " ")
-        guard parts.count == 3, ["GET", "HEAD"].contains(String(parts[0])),
-              let url = urls[String(parts[1].dropFirst())] else {
+        guard parts.count == 3, ["GET", "HEAD"].contains(String(parts[0])) else {
+            send(id, status: 404, body: Data()); return
+        }
+        let lookupKey = String(parts[1].dropFirst())
+        if let synthetic = syntheticManifests[lookupKey] {
+            if synthetic.text.contains("#EXT-X-STREAM-INF:") { onQualities?(FilmMediaTransform.qualities(synthetic.text)) }
+            let rewritten = FilmMediaTransform.playlist(synthetic.text, base: synthetic.baseURL, mapWithHint: { [self] u, hint in
+                self.localURL(u, hint: hint)
+            })
+            send(id, status: 200, body: Data(rewritten.utf8), type: "application/vnd.apple.mpegurl", head: parts[0] == "HEAD")
+            return
+        }
+        guard let url = urls[lookupKey] else {
             send(id, status: 404, body: Data()); return
         }
         do {
@@ -169,15 +198,25 @@ final class FilmMediaRelay {
                 let text = FilmMediaTransform.unwrapEncryptedM3U8(rawText, videoHash: headers["X-StreamC-Hash"])
                 if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") {
                     if text.contains("#EXT-X-STREAM-INF:") { onQualities?(FilmMediaTransform.qualities(text)) }
-                    body = Data(FilmMediaTransform.playlist(text, base: http.url ?? url, map: localURL).utf8)
+                    body = Data(FilmMediaTransform.playlist(text, base: http.url ?? url, mapWithHint: { [self] u, hint in
+                        self.localURL(u, hint: hint)
+                    }).utf8)
                     type = "application/vnd.apple.mpegurl"
                 } else {
                     body = FilmMediaTransform.unwrap(data)
-                    type = http.mimeType ?? "application/octet-stream"
+                    type = (body.first == 0x47 && body.count >= 188) ? "video/mp2t" : (http.mimeType ?? "application/octet-stream")
                 }
             } else {
                 body = FilmMediaTransform.unwrap(data)
-                type = body.starts(with: Data("WEBVTT".utf8)) ? "text/vtt" : (body != data ? (body.first == 0x47 ? "video/mp2t" : "video/mp4") : http.mimeType ?? "application/octet-stream")
+                if body.starts(with: Data("WEBVTT".utf8)) {
+                    type = "text/vtt"
+                } else if body.first == 0x47 && body.count >= 188 {
+                    type = "video/mp2t"
+                } else if body != data {
+                    type = "video/mp4"
+                } else {
+                    type = http.mimeType ?? "application/octet-stream"
+                }
             }
             let rangeHeader = lines.first { $0.lowercased().hasPrefix("range:") }?.dropFirst(6).trimmingCharacters(in: .whitespaces)
             if let rangeHeader {

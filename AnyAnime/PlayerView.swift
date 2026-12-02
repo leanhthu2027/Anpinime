@@ -52,9 +52,11 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
     private var verificationTimer: Timer?
     private var nativeSource: URL?
     private var failedNativeSources = Set<URL>()
+    private var failedAnimeManifests = Set<String>()
     private var nativeStartedAt = Date()
     private var preparingNative = false
     private var deferredDirectSource: (url: URL, referer: URL)?
+    private var deferredDirectManifest: (manifest: String, referer: URL)?
     private var nativeFallbackPosition = 0.0
     private var websiteOwnsPlayback = false
     private var webPiPConfigured = false
@@ -87,6 +89,7 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
     private var miruroSelectedFile: URL?
     private var miruroCaptionTask: Task<Void, Never>?
     private var miruroRelayTask: Task<Void, Never>?
+    private var animeRelayTask: Task<Void, Never>?
     private var miruroResumePosition = 0.0
     private let captionClient = AetherSubtitleClient()
 
@@ -169,6 +172,7 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
         resetWebPictureInPicture(publishState: false)
         miruroCaptionTask?.cancel()
         miruroRelayTask?.cancel()
+        animeRelayTask?.cancel()
         NotificationCenter.default.removeObserver(self)
         mpvController?.shutdown(); mpvController = nil
         requestTask?.cancel()
@@ -349,9 +353,16 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
             return
         }
         guard active, mpvController == nil, playerController == nil else { return }
-        if let source = deferredDirectSource, directWebView != nil {
+        if let item = deferredDirectManifest, directWebView != nil {
+            deferredDirectManifest = nil
+            startAnimeNativeHandoff(url: nil, manifest: item.manifest, referer: item.referer, fromWebsite: false)
+        } else if let source = deferredDirectSource, directWebView != nil {
             deferredDirectSource = nil
-            showNativePlayer(url: source.url, referer: source.referer)
+            if episode.source == .anime {
+                startAnimeNativeHandoff(url: source.url, manifest: nil, referer: source.referer, fromWebsite: false)
+            } else {
+                showNativePlayer(url: source.url, referer: source.referer)
+            }
         } else {
             webHomeRequestID = nil
             configureWebPictureInPicture()
@@ -602,21 +613,30 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
     }
 
     private func attemptDirectPlayer() {
-        if let html = service.cachedHTML(for: episodeURL), let values = HTMLParser.playerParameters(from: html) {
+        if let html = service.cachedHTML(for: episodeURL),
+           let values = HTMLParser.playerParameters(from: html, url: episodeURL) {
             startDirect(parameters: PlayerParameters(filmID: values.filmID, hash: values.hash)); return
         }
-        var request = URLRequest(url: episodeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-        request.setValue(AnimeService.userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue(baseURL.absoluteString, forHTTPHeaderField: "Referer")
 
         requestTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let (data, response) = try await Self.episodeSession.data(for: request)
+                let html: String
+                do {
+                    html = try await self.service.html(for: self.episodeURL)
+                } catch {
+                    var request = URLRequest(url: self.episodeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+                    request.setValue(AnimeService.userAgent, forHTTPHeaderField: "User-Agent")
+                    request.setValue(self.baseURL.absoluteString, forHTTPHeaderField: "Referer")
+                    let (data, response) = try await Self.episodeSession.data(for: request)
+                    guard let http = response as? HTTPURLResponse, (200..<400).contains(http.statusCode),
+                          let decoded = String(data: data, encoding: .utf8) else {
+                        throw error
+                    }
+                    html = decoded
+                }
                 guard self.active, !Task.isCancelled else { return }
-                guard let http = response as? HTTPURLResponse, (200..<400).contains(http.statusCode),
-                      let html = String(data: data, encoding: .utf8),
-                      let values = HTMLParser.playerParameters(from: html) else {
+                guard let values = HTMLParser.playerParameters(from: html, url: self.episodeURL) else {
                     self.startFallback()
                     return
                 }
@@ -644,7 +664,14 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
         let film64 = Data(parameters.filmID.utf8).base64EncodedString()
         let key64 = Data("dm_thang_suc_vat_get_link_an_dbt".utf8).base64EncodedString()
         let html = directPlayerHTML(hash64: hash64, film64: film64, key64: key64)
-        webView.loadHTMLString(html, baseURL: baseURL)
+        Task { @MainActor [weak self, weak webView] in
+            guard let self, let webView else { return }
+            for cookie in HTTPCookieStorage.shared.cookies ?? [] {
+                await webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
+            }
+            guard self.active, webView === self.directWebView else { return }
+            webView.loadHTMLString(html, baseURL: self.episodeURL)
+        }
 
         fallbackTimer?.invalidate()
         // The direct endpoint normally answers in a few seconds. Move on quickly when
@@ -658,6 +685,7 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
         guard active, playerController == nil, mpvController == nil,
               !playback.pictureInPictureActive, !playback.pictureInPicturePending else { return }
         deferredDirectSource = nil
+        deferredDirectManifest = nil
         fallbackTimer?.invalidate()
         ["videoFound", "iframeFound", "playerReady", "playerError", "mediaState", "pipState"].forEach {
             directWebView?.configuration.userContentController.removeScriptMessageHandler(forName: $0)
@@ -814,7 +842,8 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
         #endif
         if useMPV {
             if !cookies.isEmpty { headers["Cookie"] = HTTPCookie.requestHeaderFields(with: cookies)["Cookie"] }
-            let controller = MPVPlaybackController(url: url, headers: headers, playback: playback, startAt: miruroResumePosition)
+            let startPosition = episode.source == .miruro ? miruroResumePosition : nativeFallbackPosition
+            let controller = MPVPlaybackController(url: url, headers: headers, playback: playback, startAt: startPosition)
             controller.onPictureInPictureEnded = { [weak self, weak controller] in
                 guard let self, let controller, self.mpvController === controller else { return }
                 self.finishDeferredShutdown()
@@ -845,7 +874,7 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
             directWebView?.stopLoading(); directWebView?.removeFromSuperview()
             fallbackWebView?.evaluateJavaScript("window.postMessage({type:'AnPinimeCommand',name:'pause',value:0},'*')")
             fallbackWebView?.isHidden = true
-            if canRestoreWebsite, fallbackWebView != nil {
+            if canRestoreWebsite, (fallbackWebView != nil || episode.source == .anime) {
                 // This handoff is optional. A URL that worked inside a website may
                 // still need its custom decoder/session. Never strand that browser.
                 nativeTimer?.invalidate()
@@ -855,7 +884,7 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
                         if self.playback.userPaused { self.nativeStartedAt = Date(); return }
                         if !self.playback.loading, self.playback.currentTime > 0.1 {
                             self.nativeTimer?.invalidate(); self.nativeTimer = nil
-                        } else if Date().timeIntervalSince(self.nativeStartedAt) > 10 {
+                        } else if Date().timeIntervalSince(self.nativeStartedAt) > 12 {
                             self.restoreWebsiteAfterNativeFailure(reason: "handoff-timeout")
                         }
                     }
@@ -1004,6 +1033,10 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
     private func restoreWebsiteAfterNativeFailure(reason: String) {
         guard active, let controller = mpvController else { return }
         if let nativeSource { failedNativeSources.insert(nativeSource) }
+        animeRelayTask?.cancel()
+        animeRelayTask = nil
+        filmRelay?.stop()
+        filmRelay = nil
         // A rotating signed URL must not restart the same failed handoff. The
         // website retains this episode until the user explicitly reloads it.
         websiteOwnsPlayback = true
@@ -1198,17 +1231,47 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
             if PlaybackSmokeTest.webOnly { return }
             #endif
             let details = message.body as? [String: String]
-            guard let value = message.body as? String ?? details?["url"], let url = resolvedURL(from: value),
-                  !failedNativeSources.contains(url), playerController == nil, mpvController == nil, !preparingNative,
+            guard playerController == nil, mpvController == nil, !preparingNative,
                   let sourceWebView = message.webView else { return }
             let fromWebsite = sourceWebView === fallbackWebView
             guard sourceWebView === directWebView || fromWebsite,
                   !playback.pictureInPictureActive, !playback.pictureInPicturePending else { return }
             if fromWebsite, websiteOwnsPlayback { return }
+            let referer = details?["referer"].flatMap(URL.init(string:)) ?? message.frameInfo.request.url ?? episodeURL
+
+            if let rawManifest = details?["manifest"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               rawManifest.hasPrefix("#EXTM3U") {
+                let sig = "\(rawManifest.count):\(rawManifest.prefix(120))"
+                guard !failedAnimeManifests.contains(sig) else { return }
+                if UIApplication.shared.applicationState != .active {
+                    if !fromWebsite { deferredDirectManifest = (rawManifest, referer) }
+                    return
+                }
+                preparingNative = true
+                nativeFallbackPosition = fromWebsite ? playback.currentTime : 0
+                let websiteURL = fromWebsite ? fallbackLoadedURL : nil
+                WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self, weak sourceWebView] cookies in
+                    guard let self, self.active else { return }
+                    self.preparingNative = false
+                    guard let sourceWebView, sourceWebView === self.directWebView || sourceWebView === self.fallbackWebView else { return }
+                    guard !fromWebsite || self.fallbackLoadedURL == websiteURL else { return }
+                    guard self.playerController == nil, self.mpvController == nil,
+                          !self.playback.pictureInPictureActive, !self.playback.pictureInPicturePending else { return }
+                    guard UIApplication.shared.applicationState == .active else {
+                        if !fromWebsite { self.deferredDirectManifest = (rawManifest, referer) }
+                        return
+                    }
+                    for cookie in cookies { HTTPCookieStorage.shared.setCookie(cookie) }
+                    self.startAnimeNativeHandoff(url: nil, manifest: rawManifest, manifestKey: sig, referer: referer, fromWebsite: fromWebsite)
+                }
+                return
+            }
+
+            guard let value = message.body as? String ?? details?["url"], let url = resolvedURL(from: value),
+                  !failedNativeSources.contains(url) else { return }
             // Allow AnimeVietsub HLS/MP4 streams discovered in fallbackWebView to hand off to native mpv
             // (enabling full native AVPictureInPictureController PiP); if mpv fails to decode,
             // restoreWebsiteAfterNativeFailure cleanly restores WebKit playback.
-            let referer = details?["referer"].flatMap(URL.init(string:)) ?? message.frameInfo.request.url ?? episodeURL
             if UIApplication.shared.applicationState != .active {
                 if !fromWebsite { deferredDirectSource = (url, referer) }
                 return
@@ -1228,7 +1291,11 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
                     return
                 }
                 for cookie in cookies { HTTPCookieStorage.shared.setCookie(cookie) }
-                self.showNativePlayer(url: url, referer: referer)
+                if self.episode.source == .anime {
+                    self.startAnimeNativeHandoff(url: url, manifest: nil, manifestKey: nil, referer: referer, fromWebsite: fromWebsite)
+                } else {
+                    self.showNativePlayer(url: url, referer: referer)
+                }
             }
         case "iframeFound":
             guard let value = message.body as? String, let url = resolvedURL(from: value) else { return }
@@ -1307,6 +1374,63 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
             startFallback()
         default:
             break
+        }
+    }
+
+    private func startAnimeNativeHandoff(url: URL?, manifest: String?, manifestKey: String? = nil, referer: URL, fromWebsite: Bool) {
+        guard active, playerController == nil, mpvController == nil,
+              !playback.pictureInPictureActive, !playback.pictureInPicturePending else { return }
+        let isDirectFile = url.map { ["mp4", "m4v", "mkv", "webm"].contains($0.pathExtension.lowercased()) } ?? false
+        if manifest == nil, let url, isDirectFile {
+            showNativePlayer(url: url, referer: referer)
+            return
+        }
+        var animeHeaders: [String: String] = [
+            "User-Agent": AnimeService.userAgent,
+            "Referer": referer.absoluteString
+        ]
+        if let scheme = referer.scheme, let host = referer.host {
+            animeHeaders["Origin"] = "\(scheme)://\(host)"
+        }
+        animeRelayTask?.cancel()
+        filmRelay?.stop()
+        filmRelay = nil
+        let relay = FilmMediaRelay(origin: referer, headers: animeHeaders,
+                                   preserveMediaExtensions: true, useSharedCookies: true,
+                                   transportStreamEnvelope: true)
+        relay.onQualities = { [weak self] options in
+            guard let self, self.active else { return }
+            if self.playback.qualities != options { self.playback.qualities = options }
+        }
+        filmRelay = relay
+        animeRelayTask = Task { @MainActor [weak self, weak relay] in
+            guard let self, let relay else { return }
+            do {
+                let localURL: URL
+                if let manifest {
+                    localURL = try await relay.start(manifest: manifest, baseURL: referer)
+                } else if let url {
+                    localURL = try await relay.start(url)
+                } else {
+                    return
+                }
+                try Task.checkCancellation()
+                guard self.active, self.filmRelay === relay,
+                      self.playerController == nil, self.mpvController == nil,
+                      !self.playback.pictureInPictureActive, !self.playback.pictureInPicturePending else { return }
+                self.showNativePlayer(url: localURL, referer: referer)
+            } catch {
+                guard self.active, !Task.isCancelled else { return }
+                if let manifestKey { self.failedAnimeManifests.insert(manifestKey) }
+                if let url { self.failedNativeSources.insert(url) }
+                if self.filmRelay === relay {
+                    relay.stop()
+                    self.filmRelay = nil
+                }
+                if !fromWebsite, self.fallbackWebView == nil {
+                    self.startFallback()
+                }
+            }
         }
     }
 
@@ -1427,27 +1551,41 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
             }
             if(!ok) throw Error('HTTP '+lastStatus);
             var text=value, encrypted='', extraKey='';
+            function extractCandidate(v){
+              if(Array.isArray(v))return extractCandidate(v[0]);
+              if(v&&typeof v==='object')return extractCandidate(v.file||v.src||v.url||v.data);
+              return typeof v==='string'?v:'';
+            }
             try {
               var json=JSON.parse(value);
               if(json.playTech&&typeof json.playTech==='string')extraKey=json.playTech;
-              var candidate=json.data||json.link||json.html;
-              if(typeof candidate==='string'&&!/^https?:\\/\\//i.test(candidate.trim())&&!/^\\s*[\\[{<]/.test(candidate)){
-                encrypted=candidate;
+              var candidate=extractCandidate(json.data)||extractCandidate(json.link)||extractCandidate(json.html);
+              if(typeof candidate==='string'&&candidate&&!/^https?:\\/\\//i.test(candidate.trim())&&!/^\\s*[\\[{<]/.test(candidate)&&!/^\\s*#EXTM3U/i.test(candidate)){
+                encrypted=candidate.trim();
               }
             } catch(e) {
-              if(!/^https?:\\/\\//i.test(value.trim())&&!/^\\s*[\\[{<]/.test(value)) encrypted=value;
+              if(!/^https?:\\/\\//i.test(value.trim())&&!/^\\s*[\\[{<]/.test(value)&&!/^\\s*#EXTM3U/i.test(value)) encrypted=value.trim();
             }
             if(encrypted){
-              var keys=extraKey?[extraKey,defaultKey]:[defaultKey];
+              var keys=(extraKey&&extraKey!==defaultKey)?[defaultKey,extraKey]:[defaultKey];
               var decrypted=null;
               for(var k=0;k<keys.length;k++){
                 try{ decrypted=await decryptPayload(encrypted,keys[k]); break; }catch(e){}
               }
               if(decrypted) text=decrypted;
             }
+            var trimmed=String(text||'').trim();
+            if(/^#EXTM3U/i.test(trimmed)){
+              window.webkit.messageHandlers.videoFound.postMessage({manifest:trimmed,referer:location.href});
+              return;
+            }
             var found=source(text); if(!found||!found.url) throw Error('Không tìm thấy nguồn video');
             var absolute=new URL(found.url,location.href).href;
-            window.webkit.messageHandlers[found.kind==='video'?'videoFound':'iframeFound'].postMessage(absolute);
+            if(found.kind==='video'){
+              window.webkit.messageHandlers.videoFound.postMessage({url:absolute,referer:location.href});
+            }else{
+              window.webkit.messageHandlers.iframeFound.postMessage(absolute);
+            }
           } catch(e) {
             var detail=(e&&e.message)||String(e);
             document.title='ERROR:'+detail;
@@ -1504,6 +1642,36 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
           var animeContext=window.__anpinimeAnimePlayback;
           var animeStartPending=!!(animeContext&&typeof animeContext.episodeID==='string'&&animeContext.episodeID);
           var animeResumeActions=new WeakSet();
+          var reportedManifests={};
+          if(animeContext&&animeContext.episodeID&&typeof URL!=='undefined'&&typeof URL.createObjectURL==='function'&&!URL.__anpinimeManifestHook){
+            URL.__anpinimeManifestHook=true;
+            var origCreateObjectURL=URL.createObjectURL.bind(URL);
+            URL.createObjectURL=function(obj){
+              var result=origCreateObjectURL(obj);
+              try{
+                if(obj instanceof Blob&&obj.size>20&&obj.size<4*1024*1024){
+                  var inspect=function(txt){
+                    var trimmed=String(txt||'').trim();
+                    if(/^#EXTM3U/i.test(trimmed)){
+                      var key=trimmed.length+':'+trimmed.slice(0,120);
+                      if(!reportedManifests[key]){
+                        reportedManifests[key]=true;
+                        try{window.webkit.messageHandlers.videoFound.postMessage({manifest:trimmed,referer:location.href});}catch(e){}
+                      }
+                    }
+                  };
+                  if(typeof obj.text==='function'){
+                    obj.text().then(inspect).catch(function(){});
+                  }else if(typeof FileReader!=='undefined'){
+                    var fr=new FileReader();
+                    fr.onload=function(){inspect(fr.result);};
+                    fr.readAsText(obj);
+                  }
+                }
+              }catch(e){}
+              return result;
+            };
+          }
           function initializeAnimePosition(v){
             if(!animeStartPending||!v||v.readyState<1||isAdvertisement(v)||pipActive(v)||pipPending(v))return;
             var position=Number(animeContext.initialPosition)||0;

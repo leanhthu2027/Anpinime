@@ -39,6 +39,8 @@ final class AnimeService: ObservableObject {
     private var detailCache: [String: (Date, AnimeDetail)] = [:]
     private var scheduleCache: [DayOfWeek: [AnimeScheduleItem]] = [:]
     private var scheduleCacheDate = Date.distantPast
+    private var miruroScheduleCache: [DayOfWeek: [AnimeScheduleItem]] = [:]
+    private var miruroScheduleCacheDate = Date.distantPast
     private var homeRequestID = UUID()
     private var homeTask: Task<Void, Never>?
 
@@ -470,10 +472,25 @@ final class AnimeService: ObservableObject {
         return detail
     }
 
-    var scheduleUpdatedAt: Date? { scheduleCache.isEmpty ? nil : scheduleCacheDate }
-    func restoreSchedule() -> (Date, [DayOfWeek: [AnimeScheduleItem]])? { AnimeScheduleStore.load() }
+    var scheduleUpdatedAt: Date? {
+        if source == .miruro { return miruroScheduleCache.isEmpty ? nil : miruroScheduleCacheDate }
+        return scheduleCache.isEmpty ? nil : scheduleCacheDate
+    }
+    func restoreSchedule() -> (Date, [DayOfWeek: [AnimeScheduleItem]])? {
+        guard source == .anime else { return nil }
+        return AnimeScheduleStore.load()
+    }
 
     func schedule(forceRefresh: Bool = false) async throws -> [DayOfWeek: [AnimeScheduleItem]] {
+        if source == .miruro {
+            if !forceRefresh, !miruroScheduleCache.isEmpty, Date().timeIntervalSince(miruroScheduleCacheDate) < 600 {
+                return miruroScheduleCache
+            }
+            let parsed = try await miruro.schedule(forceRefresh: forceRefresh)
+            miruroScheduleCache = parsed
+            miruroScheduleCacheDate = Date()
+            return parsed
+        }
         if !forceRefresh, !scheduleCache.isEmpty, Date().timeIntervalSince(scheduleCacheDate) < 600 {
             return scheduleCache
         }

@@ -1,120 +1,180 @@
 // AnyAnime/IntroVideoView.swift
 import SwiftUI
-import AVFoundation
 
-struct IntroVideoView: UIViewControllerRepresentable {
+/// Native Retina 60/120fps AnPinime V8 intro without the center vertical divider bar.
+struct IntroVideoView: View {
     let finished: () -> Void
-    func makeUIViewController(context: Context) -> IntroVideoController { IntroVideoController(finished: finished) }
-    func updateUIViewController(_ controller: IntroVideoController, context: Context) {}
-    static func dismantleUIViewController(_ controller: IntroVideoController, coordinator: ()) { controller.stop() }
-}
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var glowVisible = false
+    @State private var wordVisible = false
+    @State private var redDotLanded = false
+    @State private var whiteDotLanded = false
+    @State private var barVisible = false
+    @State private var completed = false
+    @State private var sequenceTask: Task<Void, Never>?
 
-final class IntroVideoController: UIViewController {
-    private let finished: () -> Void
-    private var player: AVPlayer?
-    private var surface: AVPlayerLayer?
-    private var statusObserver: NSKeyValueObservation?
-    private var endObserver: NSObjectProtocol?
-    private var failureObserver: NSObjectProtocol?
-    private var deadline: DispatchWorkItem?
-    private var completed = false
+    var body: some View {
+        GeometryReader { geo in
+            let fontSize = min(max(geo.size.width * 0.135, 44), 76)
+            let dropDistance = max(140, fontSize * 3.0)
 
-    init(finished: @escaping () -> Void) {
-        self.finished = finished
-        super.init(nibName: nil, bundle: nil)
-    }
+            ZStack {
+                Color.black.ignoresSafeArea()
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [Color.anpinimeAccent.opacity(0.24), Color.anpinimeAccentDeep.opacity(0.08), .clear],
+                            center: .center,
+                            startRadius: 8,
+                            endRadius: fontSize * 3.2
+                        )
+                    )
+                    .frame(width: fontSize * 6.4, height: fontSize * 6.4)
+                    .scaleEffect(glowVisible ? 1.0 : 0.72)
+                    .opacity(glowVisible ? 1.0 : 0.0)
 
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .black
-        guard let url = Bundle.main.url(forResource: "Intro", withExtension: "mp4") else {
-            complete()
-            return
-        }
-        try? AVAudioSession.sharedInstance().setCategory(.ambient, options: .mixWithOthers)
-        let item = AVPlayerItem(url: url)
-        let player = AVPlayer(playerItem: item)
-        player.isMuted = true
-        player.actionAtItemEnd = .pause
-        self.player = player
+                VStack(spacing: fontSize * 0.24) {
+                    HStack(alignment: .firstTextBaseline, spacing: -fontSize * 0.042) {
+                        Text("AnP")
+                            .font(.system(size: fontSize, weight: .black))
+                            .foregroundColor(.anpinimeWordmarkRed)
 
-        let surface = AVPlayerLayer(player: player)
-        surface.backgroundColor = UIColor.black.cgColor
-        surface.videoGravity = .resizeAspect
-        surface.opacity = 0
-        self.surface = surface
-        view.layer.addSublayer(surface)
+                        IntroDroppingILetter(
+                            color: .anpinimeWordmarkRed,
+                            size: fontSize,
+                            dotOffset: redDotLanded ? 0 : -dropDistance,
+                            dotOpacity: redDotLanded ? 1 : 0
+                        )
 
-        statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] playerItem, _ in
-            DispatchQueue.main.async {
-                guard let self, !self.completed else { return }
-                switch playerItem.status {
-                case .readyToPlay:
-                    self.surface?.opacity = 1
-                case .failed:
-                    self.complete()
-                default:
-                    break
+                        Text("n")
+                            .font(.system(size: fontSize, weight: .black))
+                            .foregroundColor(.anpinimeWordmarkWhite)
+
+                        IntroDroppingILetter(
+                            color: .anpinimeWordmarkWhite,
+                            size: fontSize,
+                            dotOffset: whiteDotLanded ? 0 : -dropDistance,
+                            dotOpacity: whiteDotLanded ? 1 : 0
+                        )
+
+                        Text("me")
+                            .font(.system(size: fontSize, weight: .black))
+                            .foregroundColor(.anpinimeWordmarkWhite)
+                    }
+                    .shadow(color: Color.anpinimeAccent.opacity(0.28), radius: 18, y: 0)
+                    .offset(y: wordVisible ? 0 : 14)
+                    .opacity(wordVisible ? 1 : 0)
+
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [.anpinimeAccentDeep, .anpinimeAccent, .anpinimeWordmarkWhite],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: barVisible ? fontSize * 1.65 : 12, height: max(3.5, fontSize * 0.065))
+                        .opacity(barVisible ? 0.95 : 0)
+                        .shadow(color: Color.anpinimeAccent.opacity(0.45), radius: 10)
                 }
             }
+            .frame(width: geo.size.width, height: geo.size.height)
         }
-        endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
-            object: item,
-            queue: .main
-        ) { [weak self] _ in
-            self?.complete()
+        .ignoresSafeArea()
+        .accessibilityLabel("AnPinime đang khởi động")
+        .onAppear { runSequence() }
+        .onDisappear {
+            sequenceTask?.cancel()
+            sequenceTask = nil
         }
-        failureObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemFailedToPlayToEndTime,
-            object: item,
-            queue: .main
-        ) { [weak self] _ in
-            self?.complete()
-        }
-        let deadline = DispatchWorkItem { [weak self] in self?.complete() }
-        self.deadline = deadline
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: deadline)
-        player.play()
     }
 
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        let bounds = view.bounds
-        let maxW = min(bounds.width * 0.90, 560)
-        let maxH = min(bounds.height * 0.60, maxW * 9.0 / 16.0)
-        surface?.frame = CGRect(
-            x: (bounds.width - maxW) / 2,
-            y: (bounds.height - maxH) / 2,
-            width: maxW,
-            height: maxH
-        )
+    private func runSequence() {
+        guard sequenceTask == nil else { return }
+        if reduceMotion {
+            glowVisible = true
+            wordVisible = true
+            redDotLanded = true
+            whiteDotLanded = true
+            barVisible = true
+            sequenceTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 750_000_000)
+                guard !Task.isCancelled else { return }
+                complete()
+            }
+            return
+        }
+
+        sequenceTask = Task { @MainActor in
+            withAnimation(.easeOut(duration: 0.7)) {
+                glowVisible = true
+            }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.timingCurve(0.22, 0.82, 0.20, 1.0, duration: 0.62)) {
+                wordVisible = true
+            }
+            try? await Task.sleep(nanoseconds: 460_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.interpolatingSpring(stiffness: 250, damping: 16)) {
+                redDotLanded = true
+            }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.interpolatingSpring(stiffness: 250, damping: 16)) {
+                whiteDotLanded = true
+            }
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.42)) {
+                barVisible = true
+            }
+            try? await Task.sleep(nanoseconds: 1_050_000_000)
+            guard !Task.isCancelled else { return }
+            complete()
+        }
     }
 
     private func complete() {
         guard !completed else { return }
         completed = true
-        stop()
-        DispatchQueue.main.async(execute: finished)
+        finished()
     }
+}
 
-    func stop() {
-        deadline?.cancel()
-        deadline = nil
-        statusObserver?.invalidate()
-        statusObserver = nil
-        player?.pause()
-        player?.replaceCurrentItem(with: nil)
-        player = nil
-        if let endObserver {
-            NotificationCenter.default.removeObserver(endObserver)
-            self.endObserver = nil
-        }
-        if let failureObserver {
-            NotificationCenter.default.removeObserver(failureObserver)
-            self.failureObserver = nil
-        }
+private struct IntroDroppingILetter: View {
+    let color: Color
+    let size: CGFloat
+    let dotOffset: CGFloat
+    let dotOpacity: Double
+
+    var body: some View {
+        Text("i")
+            .font(.system(size: size, weight: .black))
+            .foregroundColor(color)
+            .mask(
+                GeometryReader { geo in
+                    let splitY = geo.size.height * 0.34
+                    Path { p in
+                        p.addRect(CGRect(x: 0, y: splitY, width: geo.size.width, height: geo.size.height - splitY))
+                    }
+                }
+            )
+            .overlay {
+                Text("i")
+                    .font(.system(size: size, weight: .black))
+                    .foregroundColor(color)
+                    .mask(
+                        GeometryReader { geo in
+                            let splitY = geo.size.height * 0.34
+                            Path { p in
+                                p.addRect(CGRect(x: -geo.size.width, y: -geo.size.height * 4, width: geo.size.width * 3, height: geo.size.height * 4 + splitY))
+                            }
+                        }
+                    )
+                    .offset(y: dotOffset)
+                    .opacity(dotOpacity)
+            }
     }
 }

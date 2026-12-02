@@ -25,41 +25,75 @@ enum FilmMediaTransform {
 
     static func unwrap(_ data: Data) -> Data {
         let signature: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
-        guard data.starts(with: signature) else { return data }
-        var offset = 8
-        while offset + 12 <= data.count {
-            let length = (0..<4).reduce(0) { ($0 << 8) | Int(data[offset + $1]) }
-            guard length <= data.count - offset - 12 else { return data }
-            let end = offset + 12 + length
-            let kind = data.subdata(in: offset + 4..<offset + 8)
-            // Rock wraps MPEG-TS in a PNG ancillary tsDa chunk, not after IEND.
-            // Require packet boundaries so an ordinary image remains untouched.
-            if kind == Data("tsDa".utf8), length >= 188 * 3, length % 188 == 0 {
-                let start = offset + 8
-                if stride(from: start, to: start + length, by: 188).allSatisfy({ data[$0] == 0x47 }) {
-                    return data.subdata(in: start..<start + length)
+        if data.starts(with: signature) {
+            var offset = 8
+            while offset + 12 <= data.count {
+                let length = (0..<4).reduce(0) { ($0 << 8) | Int(data[offset + $1]) }
+                guard length <= data.count - offset - 12 else { return data }
+                let end = offset + 12 + length
+                let kind = data.subdata(in: offset + 4..<offset + 8)
+                // Rock wraps MPEG-TS in a PNG ancillary tsDa chunk, not after IEND.
+                // Require packet boundaries so an ordinary image remains untouched.
+                if kind == Data("tsDa".utf8), length >= 188 * 3, length % 188 == 0 {
+                    let start = offset + 8
+                    if stride(from: start, to: start + length, by: 188).allSatisfy({ data[$0] == 0x47 }) {
+                        return data.subdata(in: start..<start + length)
+                    }
+                }
+                if kind == Data("IEND".utf8) {
+                    return end < data.count ? data.subdata(in: end..<data.count) : data
+                }
+                offset = end
+            }
+            return data
+        }
+        // Unwrap non-PNG fake image/HTML envelopes (JPEG/GIF/BMP/WebP prefix) preceding MPEG-TS packets.
+        if data.first != 0x47, data.count >= 188 * 3 + 4 {
+            let isFakeImage = (data[0] == 0xFF && data[1] == 0xD8)
+                || data.starts(with: Data("GIF8".utf8))
+                || data.starts(with: Data("BM".utf8))
+                || data.starts(with: Data("RIFF".utf8))
+            if isFakeImage {
+                let limit = min(2048, data.count - 188 * 3)
+                for off in 1..<limit where data[off] == 0x47 && data[off + 188] == 0x47 && data[off + 376] == 0x47 {
+                    return data.subdata(in: off..<data.count)
                 }
             }
-            if kind == Data("IEND".utf8) {
-                return end < data.count ? data.subdata(in: end..<data.count) : data
-            }
-            offset = end
         }
         return data
     }
 
     static func playlist(_ text: String, base: URL, map: (URL) -> URL) -> String {
+        playlist(text, base: base, mapWithHint: { url, _ in map(url) })
+    }
+
+    static func playlist(_ text: String, base: URL, mapWithHint: (URL, String?) -> URL) -> String {
         let expression = try! NSRegularExpression(pattern: #"URI="([^"]+)""#)
+        var nextLineHint: String? = nil
         return text.components(separatedBy: .newlines).map { line in
             let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !clean.isEmpty, !clean.hasPrefix("#"), let url = MovieCatalog.url(clean, base: base) {
-                return map(url).absoluteString
+            if !clean.isEmpty, !clean.hasPrefix("#") {
+                let hint = nextLineHint
+                nextLineHint = nil
+                if let url = MovieCatalog.url(clean, base: base) {
+                    return mapWithHint(url, hint).absoluteString
+                }
+                return line
             }
+            if clean.hasPrefix("#EXT-X-STREAM-INF:") {
+                nextLineHint = "m3u8"
+            } else if clean.hasPrefix("#EXTINF:") {
+                nextLineHint = "ts"
+            }
+            let attrHint: String? = clean.hasPrefix("#EXT-X-MEDIA:") ? "m3u8"
+                : clean.hasPrefix("#EXT-X-KEY:") ? "key"
+                : clean.hasPrefix("#EXT-X-MAP:") ? "mp4"
+                : nil
             var result = line
             for match in expression.matches(in: line, range: NSRange(line.startIndex..., in: line)).reversed() {
                 guard let range = Range(match.range(at: 1), in: result),
                       let url = MovieCatalog.url(String(result[range]), base: base) else { continue }
-                result.replaceSubrange(range, with: map(url).absoluteString)
+                result.replaceSubrange(range, with: mapWithHint(url, attrHint).absoluteString)
             }
             return result
         }.joined(separator: "\n")

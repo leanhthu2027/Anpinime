@@ -1,3 +1,4 @@
+// AnyAnime/AppSettingsView.swift
 import SwiftUI
 
 struct AppSettingsView: View {
@@ -7,8 +8,6 @@ struct AppSettingsView: View {
     @AppStorage("AnPinime.autoNext") private var autoNext = true
     @AppStorage("AnPinime.rememberSpeed") private var rememberSpeed = true
     @AppStorage("AnPinime.skipSeconds") private var skipSeconds = 10
-    @State private var animeURL = UserDefaults.standard.string(forKey: AnimeSiteConfiguration.customURLKey) ?? ""
-    @State private var animeSourceMessage = ""
 
     var body: some View {
         Form {
@@ -28,6 +27,18 @@ struct AppSettingsView: View {
                         .font(.subheadline).foregroundColor(.anpinimeTextSecondary).multilineTextAlignment(.center)
                 }.frame(maxWidth: .infinity).padding(.vertical, 18)
             }
+            Section("Thư viện") {
+                LabeledContentCompat(title: "Nguồn đang chọn", value: service.source.title)
+                if let onChooseLibrary {
+                    Button(action: onChooseLibrary) { Label("Đổi thư viện", systemImage: "square.grid.2x2") }
+                }
+                Button {
+                    Task { await service.loadHome(forceDomainRefresh: true) }
+                } label: {
+                    Label("Làm mới danh sách phim", systemImage: "arrow.clockwise")
+                }
+                .disabled(service.homeLoading)
+            }
             Section("Trải nghiệm xem") {
                 Toggle("PiP khi rời ứng dụng", isOn: $automaticPiP)
                 Toggle("Tự phát tập tiếp theo", isOn: $autoNext)
@@ -36,37 +47,9 @@ struct AppSettingsView: View {
                     ForEach([5, 10, 15, 30], id: \.self) { Text("\($0) giây").tag($0) }
                 }
             }
-            Section("Kết nối") {
-                LabeledContentCompat(title: "Nguồn đang chọn", value: service.source.subtitle)
-                if let onChooseLibrary {
-                    Button(action: onChooseLibrary) { Label("Đổi thư viện", systemImage: "square.grid.2x2") }
-                }
-                if !service.source.isMovie { LabeledContentCompat(title: "Máy chủ", value: service.baseURL.host ?? "Đang kết nối") }
-                Button("Làm mới danh sách và kết nối") { Task { await service.loadHome(forceDomainRefresh: true) } }
-                    .disabled(service.homeLoading)
-            }
-            if service.source == .anime {
-                Section {
-                    TextField("https://…", text: $animeURL)
-                        .keyboardType(.URL).textInputAutocapitalization(.never).disableAutocorrection(true)
-                    Button("Lưu website anime") {
-                        let value = animeURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !value.isEmpty && AnimeSiteConfiguration.normalizedBase(value) == nil {
-                            animeSourceMessage = "Nhập địa chỉ gốc HTTPS của website, không kèm đường dẫn hoặc tham số."
-                            return
-                        }
-                        UserDefaults.standard.set(value, forKey: AnimeSiteConfiguration.customURLKey)
-                        animeSourceMessage = value.isEmpty ? "Đã chọn tìm tên miền tự động." : "Đã lưu website anime."
-                        Task { await service.reloadAnimeSource() }
-                    }.disabled(service.homeLoading)
-                    if !animeSourceMessage.isEmpty { Text(animeSourceMessage).font(.footnote).foregroundStyle(.secondary) }
-                } header: { Text("Website anime") }
-                  footer: { Text("Địa chỉ này dùng chung cho danh sách, tìm kiếm, thông tin, tập phim và lịch chiếu anime. Để trống để tìm tên miền tự động.") }
-            }
-            if service.source == .aether { AetherSettingsSection() }
             Section("Giới thiệu") {
                 LabeledContentCompat(title: "Ứng dụng", value: "AnPinime")
-                LabeledContentCompat(title: "Phiên bản", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0")
+                LabeledContentCompat(title: "Phiên bản", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.9.4")
                 LabeledContentCompat(title: "Tác giả", value: "KingLTN")
                 Text("Khám phá anime và phim, chọn nguồn yêu thích và tận hưởng từng khung hình.")
                     .font(.footnote).foregroundColor(.secondary)
@@ -105,4 +88,3 @@ private struct LabeledContentCompat: View {
     let value: String
     var body: some View { HStack { Text(title); Spacer(); Text(value).foregroundColor(.secondary) } }
 }
-

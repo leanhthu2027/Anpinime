@@ -37,7 +37,7 @@ struct AnimeScheduleView: View {
                     VStack(spacing: 12) {
                         ProgressView()
                             .scaleEffect(1.2)
-                        Text("Đang tải lịch chiếu AnimeVietsub…")
+                        Text("Đang tải lịch chiếu \(service.source.title)…")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     }

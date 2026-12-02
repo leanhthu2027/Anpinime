@@ -509,11 +509,14 @@ enum HTMLParser {
         return nil
     }
 
-    static func playerParameters(from html: String) -> (filmID: String, hash: String)? {
-        guard let filmID = first(#"filmInfo\.filmID\s*=\s*parseInt\(['\"](\d+)['\"]\)"#, in: html) else { return nil }
-        let hash = first(#"AnimeVsub\(['\"]([^'\"]+)['\"]"#, in: html)
-            ?? first(#"class=[\"'][^\"']*active[^\"']*[\"'][^>]*data-hash=[\"']([^\"']+)[\"']"#, in: html)
-            ?? first(#"data-hash=[\"']([^\"']+)[\"']"#, in: html)
+    static func playerParameters(from html: String, url: URL? = nil) -> (filmID: String, hash: String)? {
+        let filmID = first(#"(?:filmInfo\s*\.\s*filmID|filmId|movie_id|id_film)\s*[:=]\s*(?:parseInt\s*\(\s*)?['\"]?(\d+)['\"]?"#, in: html)
+            ?? url.flatMap { first(#"-a(\d+)(?:/|\.html|$)"#, in: $0.absoluteString) }
+            ?? "1"
+        let hash = first(#"AnimeVsub\s*\(\s*['\"]([^'\"]+)['\"]"#, in: html)
+            ?? first(#"class=[\"'][^\"']*\bactive\b[^\"']*[\"'][^>]*data-(?:hash|play)=[\"']([^\"']+)[\"']"#, in: html)
+            ?? first(#"data-(?:hash|play)=[\"']([^\"']+)[\"']"#, in: html)
+            ?? first(#"data-id=[\"']([A-Za-z0-9+/=_-]{10,})[\"']"#, in: html)
         guard let hash, !hash.isEmpty else { return nil }
         return (filmID, hash)
     }

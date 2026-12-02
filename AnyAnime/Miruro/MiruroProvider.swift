@@ -1,3 +1,4 @@
+// AnyAnime/Miruro/MiruroProvider.swift
 import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
@@ -17,7 +18,7 @@ struct MiruroPage {
     private let chunks: [Int: [Any]]
 
     init(_ data: Data) throws {
-        guard data.count <= 8 * 1024 * 1024, let text = String(data: data, encoding: .utf8) else {
+        guard data.count <= 12 * 1024 * 1024, let text = String(data: data, encoding: .utf8) else {
             throw AnimeServiceError.invalidResponse
         }
         var nodes: [[Any]] = []
@@ -25,11 +26,14 @@ struct MiruroPage {
         for line in text.split(whereSeparator: \.isNewline) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard trimmed.hasPrefix("{") else { continue }
-            let packet = try JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? Object
-            if let entries = packet?["nodes"] as? [Any] {
-                nodes += entries.compactMap { ($0 as? Object)?["data"] as? [Any] }
-            } else if packet?["type"] as? String == "chunk", let id = Self.intIndex(packet?["id"]),
-                      let table = packet?["data"] as? [Any] {
+            guard let packet = (try? JSONSerialization.jsonObject(with: Data(trimmed.utf8))) as? Object else { continue }
+            if let entries = packet["nodes"] as? [Any] {
+                nodes += entries.compactMap { entry -> [Any]? in
+                    guard let obj = entry as? Object, obj["type"] as? String == "data" || obj["data"] != nil else { return nil }
+                    return obj["data"] as? [Any]
+                }
+            } else if packet["type"] as? String == "chunk", let id = Self.intIndex(packet["id"]),
+                      let table = packet["data"] as? [Any] {
                 chunks[id] = table
             }
         }
@@ -41,8 +45,10 @@ struct MiruroPage {
     func field(_ key: String) -> Any? {
         for table in nodes.reversed() {
             if let root = table.first as? Object, let index = Self.intIndex(root[key]) {
-                var budget = 100_000
-                return decode(index, in: table, depth: 0, budget: &budget)
+                var budget = 400_000
+                var memo: [Int: Any] = [:]
+                var visiting = Set<Int>()
+                return decode(index, in: table, depth: 0, budget: &budget, memo: &memo, visiting: &visiting)
             }
         }
         return nil
@@ -51,8 +57,10 @@ struct MiruroPage {
     func chunkMatching(_ predicate: (Object) -> Bool) -> Object? {
         for id in chunks.keys.sorted() {
             guard let table = chunks[id] else { continue }
-            var budget = 100_000
-            if let decoded = decode(0, in: table, depth: 0, budget: &budget) as? Object,
+            var budget = 400_000
+            var memo: [Int: Any] = [:]
+            var visiting = Set<Int>()
+            if let decoded = decode(0, in: table, depth: 0, budget: &budget, memo: &memo, visiting: &visiting) as? Object,
                predicate(decoded) {
                 return decoded
             }
@@ -69,37 +77,70 @@ struct MiruroPage {
         return value as? Int
     }
 
-    private func decode(_ index: Int, in table: [Any], depth: Int, budget: inout Int) -> Any? {
-        guard table.indices.contains(index), depth < 48, budget > 0 else { return nil }
+    private func decode(_ index: Int, in table: [Any], depth: Int, budget: inout Int,
+                        memo: inout [Int: Any], visiting: inout Set<Int>) -> Any? {
+        guard table.indices.contains(index), depth < 56, budget > 0 else { return nil }
+        if let cached = memo[index] { return cached }
+        guard visiting.insert(index).inserted else { return nil }
+        defer { visiting.remove(index) }
         budget -= 1
         let value = table[index]
         if let object = value as? Object {
             var decoded: Object = [:]
             for (key, reference) in object {
                 if let next = Self.intIndex(reference) {
-                    decoded[key] = decode(next, in: table, depth: depth + 1, budget: &budget)
+                    if let resolved = decode(next, in: table, depth: depth + 1, budget: &budget, memo: &memo, visiting: &visiting) {
+                        decoded[key] = resolved
+                    }
+                } else if !(reference is NSNull) {
+                    decoded[key] = reference
                 }
             }
+            memo[index] = decoded
             return decoded
         }
         if let array = value as? [Any] {
-            if array.first as? String == "Promise", array.count == 2,
-               let rawRef = Self.intIndex(array[1]) {
-                if table.indices.contains(rawRef),
-                   let id = Self.intIndex(table[rawRef]),
-                   let chunk = chunks[id] {
-                    return decode(0, in: chunk, depth: depth + 1, budget: &budget)
+            if let tag = array.first as? String, array.count >= 2 {
+                if tag == "Promise", let rawRef = Self.intIndex(array[1]) {
+                    if table.indices.contains(rawRef),
+                       let id = Self.intIndex(table[rawRef]),
+                       let chunk = chunks[id] {
+                        var chunkMemo: [Int: Any] = [:]
+                        var chunkVisiting = Set<Int>()
+                        if let resolved = decode(0, in: chunk, depth: depth + 1, budget: &budget, memo: &chunkMemo, visiting: &chunkVisiting) {
+                            memo[index] = resolved
+                            return resolved
+                        }
+                    }
+                    if let chunk = chunks[rawRef] {
+                        var chunkMemo: [Int: Any] = [:]
+                        var chunkVisiting = Set<Int>()
+                        if let resolved = decode(0, in: chunk, depth: depth + 1, budget: &budget, memo: &chunkMemo, visiting: &chunkVisiting) {
+                            memo[index] = resolved
+                            return resolved
+                        }
+                    }
+                    return nil
                 }
-                if let chunk = chunks[rawRef] {
-                    return decode(0, in: chunk, depth: depth + 1, budget: &budget)
+                if tag == "Date" || tag == "URL" || tag == "BigInt" {
+                    if let next = Self.intIndex(array[1]) {
+                        return decode(next, in: table, depth: depth + 1, budget: &budget, memo: &memo, visiting: &visiting)
+                    }
+                    return array[1] is NSNull ? nil : array[1]
                 }
             }
-            return array.compactMap { entry -> Any? in
-                guard let next = Self.intIndex(entry) else { return nil }
-                return decode(next, in: table, depth: depth + 1, budget: &budget)
+            let decoded = array.compactMap { entry -> Any? in
+                if let next = Self.intIndex(entry) {
+                    return decode(next, in: table, depth: depth + 1, budget: &budget, memo: &memo, visiting: &visiting)
+                }
+                return entry is NSNull ? nil : entry
             }
+            memo[index] = decoded
+            return decoded
         }
-        return value is NSNull ? nil : value
+        if value is NSNull { return nil }
+        memo[index] = value
+        return value
     }
 }
 
@@ -130,7 +171,7 @@ private final class MiruroWebBridge: NSObject, WKNavigationDelegate {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
-        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 720), configuration: config)
+        let view = WKWebView(frame: CGRect(x: -2000, y: 0, width: 390, height: 844), configuration: config)
         view.customUserAgent = Self.userAgent
         view.navigationDelegate = self
         view.isOpaque = false
@@ -156,7 +197,7 @@ private final class MiruroWebBridge: NSObject, WKNavigationDelegate {
         guard let window = keyWindow() else { return }
         if webView.superview !== window {
             webView.removeFromSuperview()
-            webView.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+            webView.frame = CGRect(x: -2000, y: 0, width: 390, height: 844)
             webView.alpha = 0.01
             webView.isUserInteractionEnabled = false
             window.addSubview(webView)
@@ -249,7 +290,7 @@ private final class MiruroWebBridge: NSObject, WKNavigationDelegate {
     }
 
     private func warmMirror(_ origin: URL, in webView: WKWebView) async -> Bool {
-        var req = URLRequest(url: origin, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        var req = URLRequest(url: origin, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 22)
         req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         webView.load(req)
         await waitForNavigation(timeoutSeconds: 8)
@@ -259,33 +300,34 @@ private final class MiruroWebBridge: NSObject, WKNavigationDelegate {
           const title = (document.title || '').toLowerCase();
           const html = (document.documentElement && document.documentElement.innerHTML || '');
           const isCF = title.includes('just a moment') || title.includes('attention required')
-            || html.includes('cf-browser-verification') || html.includes('challenge-platform')
-            || html.includes('challenges.cloudflare.com');
+            || html.includes('cf-browser-verification') || html.includes('_cf_chl_opt')
+            || Boolean(document.querySelector('#challenge-form,#challenge-stage,.cf-turnstile,iframe[src*="challenges.cloudflare.com"]'));
           const hasInteractive = Boolean(document.querySelector('iframe[src*="challenges.cloudflare.com"],.cf-turnstile,#challenge-stage input[type="checkbox"]'));
-          const ready = !isCF && document.body && (document.body.innerText || '').trim().length > 40;
+          const hasApp = html.includes('__sveltekit_') || Boolean(document.querySelector('a[href*="/watch/"],a[href*="/info/"],main,[data-sveltekit-preload-data]'))
+            || (document.body && (document.body.textContent || '').trim().length > 200);
+          const ready = !isCF && hasApp;
           return { ready, isCF, hasInteractive };
         })()
         """
 
         let start = Date()
         var shownInteractive = false
-        while Date().timeIntervalSince(start) < 28 {
+        while Date().timeIntervalSince(start) < 30 {
             if Task.isCancelled { return false }
             if let result = try? await webView.evaluateJavaScript(inspectJS) as? [String: Any] {
                 let ready = result["ready"] as? Bool ?? false
                 let isCF = result["isCF"] as? Bool ?? false
                 let hasInteractive = result["hasInteractive"] as? Bool ?? false
                 if ready { return true }
-                if isCF, hasInteractive, !shownInteractive, Date().timeIntervalSince(start) > 6 {
+                if isCF, hasInteractive, !shownInteractive, Date().timeIntervalSince(start) > 4.5 {
                     shownInteractive = true
                     presentInteractive(webView)
                 }
             }
             if shownInteractive, presentedHost == nil {
-                // User manually dismissed verification sheet
                 return false
             }
-            try? await Task.sleep(nanoseconds: 450_000_000)
+            try? await Task.sleep(nanoseconds: 400_000_000)
         }
         return false
     }
@@ -310,7 +352,9 @@ private final class MiruroWebBridge: NSObject, WKNavigationDelegate {
         _ = try await ensureWarm(force: false)
         let webView = ensureWebView()
         let firstTry = try await runBatchJS(paths: paths, in: webView)
-        let blocked = firstTry.values.contains { $0.status == 403 || $0.status == 503 || Self.looksLikeCloudflare($0.body) }
+        let blocked = firstTry.values.contains {
+            $0.status == 0 || $0.status == 403 || $0.status == 503 || Self.looksLikeCloudflare($0.body)
+        }
         if blocked {
             invalidateWarmup()
             _ = try await ensureWarm(force: true)
@@ -334,6 +378,7 @@ private final class MiruroWebBridge: NSObject, WKNavigationDelegate {
             const resp = await fetch(p, {
               method: 'GET',
               credentials: 'include',
+              cache: 'no-store',
               headers: { 'Accept': 'application/json,text/sveltekit-data,*/*' }
             });
             const text = await resp.text();
@@ -358,7 +403,7 @@ private final class MiruroWebBridge: NSObject, WKNavigationDelegate {
 
     static func looksLikeCloudflare(_ text: String) -> Bool {
         let head = String(text.prefix(1024)).lowercased()
-        return head.contains("just a moment") || head.contains("cf-browser-verification") || head.contains("challenges.cloudflare.com")
+        return head.contains("just a moment") || head.contains("cf-browser-verification") || head.contains("_cf_chl_opt")
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -389,27 +434,30 @@ final class MiruroProvider: MovieSourceProviding {
     var baseURL: URL { activeBaseURL }
 
     let categories: [AnimeCategory] = [
-        .init(title: "Thịnh hành", path: "sort=TRENDING_DESC"),
-        .init(title: "Phổ biến", path: "sort=POPULARITY_DESC"),
-        .init(title: "Điểm cao", path: "sort=SCORE_DESC"),
-        .init(title: "Đang chiếu", path: "status=RELEASING"),
-        .init(title: "Sắp chiếu", path: "status=NOT_YET_RELEASED"),
-        .init(title: "Trọn bộ", path: "status=FINISHED"),
-        .init(title: "Phim lẻ", path: "format=MOVIE"),
-        .init(title: "Phim bộ", path: "format=TV"),
-        .init(title: "OVA", path: "format=OVA")
+        .init(title: "Phổ biến nhất", path: "sort=", group: "Danh mục"),
+        .init(title: "Đánh giá cao nhất", path: "sort=-score", group: "Danh mục"),
+        .init(title: "Mới cập nhật", path: "sort=-updated_at", group: "Danh mục"),
+        .init(title: "Năm mới nhất", path: "sort=-season_year", group: "Danh mục"),
+        .init(title: "Đang phát sóng", path: "status=RELEASING", group: "Danh mục"),
+        .init(title: "Sắp tới", path: "status=NOT_YET_RELEASED", group: "Danh mục"),
+        .init(title: "Trọn bộ", path: "status=FINISHED", group: "Danh mục"),
+        .init(title: "Phim lẻ (Movie)", path: "format=MOVIE", group: "Danh mục"),
+        .init(title: "Phim bộ (TV)", path: "format=TV", group: "Danh mục"),
+        .init(title: "OVA", path: "format=OVA", group: "Danh mục"),
+        .init(title: "Lồng tiếng (Dub)", path: "tracks=dub", group: "Danh mục")
     ] + ["Action", "Adventure", "Comedy", "Drama", "Fantasy", "Horror", "Mecha",
          "Mystery", "Psychological", "Romance", "Sci-Fi", "Slice of Life", "Sports",
-         "Supernatural", "Thriller"].map { AnimeCategory(title: $0, path: "genre=" + $0) }
+         "Supernatural", "Thriller"].map { AnimeCategory(title: $0, path: "genres=" + $0, group: "Thể loại") }
     let notice = ""
 
     private let session: URLSession
     private let usesExternalSession: Bool
-    private var preferWebBridgeUntil: Date = .distantPast
     private var initialStreams: (url: URL, date: Date, streams: [NativeStream])?
     private var homeCache: (date: Date, sections: [AnimeSection])?
     private var detailCache: [String: (date: Date, detail: AnimeDetail)] = [:]
     private var sourcesCache: [String: (date: Date, streams: [NativeStream])] = [:]
+    private var browseCursors: [String: [Int: String]] = [:]
+    private var scheduleCache: (date: Date, data: [DayOfWeek: [AnimeScheduleItem]])?
 
     init(session suppliedSession: URLSession? = nil) {
         self.usesExternalSession = suppliedSession != nil
@@ -430,6 +478,11 @@ final class MiruroProvider: MovieSourceProviding {
         homeCache = nil
         detailCache.removeAll()
         sourcesCache.removeAll()
+        browseCursors.removeAll()
+        scheduleCache = nil
+        #if canImport(WebKit) && canImport(UIKit)
+        if !usesExternalSession { MiruroWebBridge.shared.invalidateWarmup() }
+        #endif
     }
 
     func home(onInitial: ([AnimeSection]) -> Void) async throws -> [AnimeSection] {
@@ -440,43 +493,80 @@ final class MiruroProvider: MovieSourceProviding {
 
         if usesExternalSession {
             let page = try MiruroPage(await request(activeBaseURL.appendingPathComponent("__data.json")))
-            let sections = parseHomeSections(from: page)
+            let sections = parseHomeSections(from: page, liveLabels: false)
             guard !sections.isEmpty else { throw AnimeServiceError.emptyData }
             onInitial(sections)
             return sections
         }
 
-        let homePath = "/__data.json"
-        let trendingPath = "/api/search/browse?sort=TRENDING_DESC&type=ANIME&limit=24&page=1&offset=0"
-        let popularPath = "/api/search/browse?sort=POPULARITY_DESC&type=ANIME&limit=24&page=1&offset=0"
-        let moviePath = "/api/search/browse?format=MOVIE&sort=POPULARITY_DESC&type=ANIME&limit=24&page=1&offset=0"
+        let homePath = "/__data.json?x-sveltekit-trailing-slash=1&x-sveltekit-invalidated=11"
+        let popularPath = "/search/__data.json?x-sveltekit-invalidated=01"
+        let topRatedPath = "/search/__data.json?sort=-score&x-sveltekit-invalidated=01"
+        let newestPath = "/search/__data.json?sort=-updated_at&x-sveltekit-invalidated=01"
+        let moviePath = "/search/__data.json?format=MOVIE&x-sveltekit-invalidated=01"
 
-        let batch = try await requestBatch(paths: [homePath, trendingPath, popularPath, moviePath])
+        let batch = try await requestBatch(paths: [homePath, popularPath, topRatedPath, newestPath, moviePath])
 
-        var sections: [AnimeSection] = []
-        if let homeData = batch[homePath], let page = try? MiruroPage(homeData) {
-            sections = parseHomeSections(from: page)
+        var homePage: MiruroPage? = batch[homePath].flatMap { try? MiruroPage($0) }
+        if homePage == nil {
+            if let fallbackData = try? await requestPath("/__data.json?x-sveltekit-invalidated=01") {
+                homePage = try? MiruroPage(fallbackData)
+            }
         }
 
-        func parseBrowse(_ data: Data?) -> [Anime] {
-            guard let data,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? Object,
-                  let rows = json["data"] as? [Object] else { return [] }
+        func parseSearchPage(_ data: Data?, cursorKey: String? = nil) -> [Anime] {
+            guard let data, let page = try? MiruroPage(data) else { return [] }
+            if let cursorKey,
+               let nextCursor = page.field("nextCursor") as? String, !nextCursor.isEmpty,
+               (page.field("hasMore") as? Bool) != false {
+                browseCursors[cursorKey, default: [:]][2] = nextCursor
+            }
+            let rows = (page.field("items") as? [Object]) ?? []
             return catalogItems(rows)
         }
 
-        let trending = parseBrowse(batch[trendingPath])
-        let popular = parseBrowse(batch[popularPath])
-        let movies = parseBrowse(batch[moviePath])
+        let popular = parseSearchPage(batch[popularPath], cursorKey: "sort=")
+        let topRated = parseSearchPage(batch[topRatedPath], cursorKey: "sort=-score")
+        let newest = parseSearchPage(batch[newestPath], cursorKey: "sort=-updated_at")
+        let movies = parseSearchPage(batch[moviePath], cursorKey: "format=MOVIE")
 
-        if !trending.isEmpty {
-            sections.append(.init(title: "Thịnh hành", items: trending, categoryPath: "sort=TRENDING_DESC"))
-        }
-        if !popular.isEmpty {
-            sections.append(.init(title: "Phổ biến nhất", items: popular, categoryPath: "sort=POPULARITY_DESC"))
-        }
-        if !movies.isEmpty {
-            sections.append(.init(title: "Phim lẻ (Movie)", items: movies, categoryPath: "format=MOVIE"))
+        var sections: [AnimeSection] = []
+        if let homePage {
+            let rails = (homePage.field("rails") as? Object) ?? homePage.chunkMatching { $0["raw"] != nil || $0["dub"] != nil }
+            let side = (homePage.field("sideLists") as? Object) ?? homePage.chunkMatching { $0["airing"] != nil || $0["upcoming"] != nil }
+
+            func appendRows(_ title: String, _ rows: Any?, path: String? = nil) {
+                let items = catalogItems(rows as? [Object] ?? [])
+                if !items.isEmpty { sections.append(.init(title: title, items: items, categoryPath: path)) }
+            }
+
+            appendRows("Nổi bật", homePage.field("hero") ?? homePage.field("spotlight"))
+            appendRows("Mới nhất · Phụ đề", (rails?["raw"] as? Object)?["latest"], path: "sort=-updated_at")
+            appendRows("Mới nhất · Lồng tiếng", (rails?["dub"] as? Object)?["latest"], path: "tracks=dub")
+            if !popular.isEmpty {
+                sections.append(.init(title: "Phổ biến", items: popular, categoryPath: "sort="))
+            }
+            if !topRated.isEmpty {
+                sections.append(.init(title: "Đánh giá cao nhất", items: topRated, categoryPath: "sort=-score"))
+            }
+            appendRows("Phát hành hàng đầu", side?["airing"], path: "status=RELEASING")
+            appendRows("Sắp tới", side?["upcoming"], path: "status=NOT_YET_RELEASED")
+            if !movies.isEmpty {
+                sections.append(.init(title: "Phim lẻ (Movie)", items: movies, categoryPath: "format=MOVIE"))
+            }
+        } else {
+            if !newest.isEmpty {
+                sections.append(.init(title: "Mới nhất", items: newest, categoryPath: "sort=-updated_at"))
+            }
+            if !popular.isEmpty {
+                sections.append(.init(title: "Phổ biến", items: popular, categoryPath: "sort="))
+            }
+            if !topRated.isEmpty {
+                sections.append(.init(title: "Đánh giá cao nhất", items: topRated, categoryPath: "sort=-score"))
+            }
+            if !movies.isEmpty {
+                sections.append(.init(title: "Phim lẻ (Movie)", items: movies, categoryPath: "format=MOVIE"))
+            }
         }
 
         guard !sections.isEmpty else { throw AnimeServiceError.emptyData }
@@ -485,7 +575,7 @@ final class MiruroProvider: MovieSourceProviding {
         return sections
     }
 
-    private func parseHomeSections(from page: MiruroPage) -> [AnimeSection] {
+    private func parseHomeSections(from page: MiruroPage, liveLabels: Bool) -> [AnimeSection] {
         let rails = (page.field("rails") as? Object) ?? page.chunkMatching { $0["raw"] != nil || $0["dub"] != nil }
         let side = (page.field("sideLists") as? Object) ?? page.chunkMatching { $0["airing"] != nil || $0["upcoming"] != nil }
         var sections: [AnimeSection] = []
@@ -494,33 +584,187 @@ final class MiruroProvider: MovieSourceProviding {
             if !items.isEmpty { sections.append(.init(title: title, items: items, categoryPath: path)) }
         }
         append("Nổi bật", page.field("hero") ?? page.field("spotlight"))
-        append("Tập mới · Phụ đề", (rails?["raw"] as? Object)?["latest"])
-        append("Tập mới · Lồng tiếng", (rails?["dub"] as? Object)?["latest"])
+        append(liveLabels ? "Mới nhất · Phụ đề" : "Tập mới · Phụ đề", (rails?["raw"] as? Object)?["latest"])
+        append(liveLabels ? "Mới nhất · Lồng tiếng" : "Tập mới · Lồng tiếng", (rails?["dub"] as? Object)?["latest"])
         append("Đang chiếu", side?["airing"], path: "status=RELEASING")
         append("Sắp chiếu", side?["upcoming"], path: "status=NOT_YET_RELEASED")
         return sections
     }
 
     func list(path: String, page: Int) async throws -> [Anime] {
-        guard categories.contains(where: { $0.path == path }), page > 0,
-              let separator = path.firstIndex(of: "=") else { return [] }
-        let name = String(path[..<separator])
-        var filters = [URLQueryItem(name: name, value: String(path[path.index(after: separator)...]))]
-        if name != "sort" { filters.append(.init(name: "sort", value: "POPULARITY_DESC")) }
-        return try await browse(filters, page: page)
+        guard page > 0 else { return [] }
+        let cleanPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if usesExternalSession {
+            guard let separator = cleanPath.firstIndex(of: "=") else { return [] }
+            let name = String(cleanPath[..<separator])
+            let value = String(cleanPath[cleanPath.index(after: separator)...])
+            var filters = [URLQueryItem(name: name, value: value)]
+            if name != "sort" { filters.append(.init(name: "sort", value: "POPULARITY_DESC")) }
+            return try await legacyBrowse(filters, page: page)
+        }
+
+        var queryItems: [URLQueryItem] = []
+        if !cleanPath.isEmpty {
+            for pair in cleanPath.split(separator: "&") {
+                guard let eq = pair.firstIndex(of: "=") else { continue }
+                var key = String(pair[..<eq])
+                var val = String(pair[pair.index(after: eq)...])
+                if key == "genre" { key = "genres" }
+                if key == "sort" {
+                    switch val {
+                    case "POPULARITY_DESC", "TRENDING_DESC": val = ""
+                    case "SCORE_DESC": val = "-score"
+                    default: break
+                    }
+                }
+                if !key.isEmpty && !val.isEmpty {
+                    queryItems.append(URLQueryItem(name: key, value: val))
+                }
+            }
+        }
+
+        if page > 1 {
+            guard let cursor = browseCursors[cleanPath]?[page], !cursor.isEmpty else { return [] }
+            queryItems.append(URLQueryItem(name: "cursor", value: cursor))
+        }
+        queryItems.append(URLQueryItem(name: "x-sveltekit-invalidated", value: "01"))
+
+        var comps = URLComponents()
+        comps.path = "/search/__data.json"
+        comps.queryItems = queryItems
+        guard let relPath = comps.string else { return [] }
+
+        let data = try await requestPath(relPath)
+        let sveltePage = try MiruroPage(data)
+        if let nextCursor = sveltePage.field("nextCursor") as? String, !nextCursor.isEmpty,
+           (sveltePage.field("hasMore") as? Bool) != false {
+            browseCursors[cleanPath, default: [:]][page + 1] = nextCursor
+        }
+        let rows = (sveltePage.field("items") as? [Object]) ?? []
+        return catalogItems(rows)
     }
 
     func search(_ query: String) async throws -> [Anime] {
-        try await browse([.init(name: "q", value: query)], page: 1)
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        if usesExternalSession {
+            return try await legacyBrowse([.init(name: "q", value: trimmed)], page: 1)
+        }
+
+        var comps = URLComponents()
+        comps.path = "/search/__data.json"
+        comps.queryItems = [
+            URLQueryItem(name: "q", value: trimmed),
+            URLQueryItem(name: "x-sveltekit-invalidated", value: "01")
+        ]
+        if let relPath = comps.string,
+           let data = try? await requestPath(relPath),
+           let sveltePage = try? MiruroPage(data),
+           let rows = sveltePage.field("items") as? [Object] {
+            let parsed = catalogItems(rows)
+            if !parsed.isEmpty { return parsed }
+        }
+
+        var apiComps = URLComponents()
+        apiComps.path = "/api/search/browse"
+        apiComps.queryItems = [
+            URLQueryItem(name: "q", value: trimmed),
+            URLQueryItem(name: "limit", value: "24"),
+            URLQueryItem(name: "type", value: "ANIME")
+        ]
+        guard let apiPath = apiComps.string else { return [] }
+        let apiData = try await requestPath(apiPath)
+        guard let json = try JSONSerialization.jsonObject(with: apiData) as? Object,
+              let rows = json["data"] as? [Object] else { return [] }
+        return catalogItems(rows)
     }
 
-    private func browse(_ filters: [URLQueryItem], page: Int) async throws -> [Anime] {
+    private func legacyBrowse(_ filters: [URLQueryItem], page: Int) async throws -> [Anime] {
         var route = URLComponents(url: activeBaseURL.appendingPathComponent("api/search/browse"), resolvingAgainstBaseURL: false)!
-        route.queryItems = filters + [.init(name: "type", value: "ANIME"), .init(name: "limit", value: "24"),
-                                      .init(name: "page", value: String(page)), .init(name: "offset", value: String((page - 1) * 24))]
+        route.queryItems = filters + [
+            .init(name: "type", value: "ANIME"),
+            .init(name: "limit", value: "24"),
+            .init(name: "page", value: String(page)),
+            .init(name: "offset", value: String((page - 1) * 24))
+        ]
         guard let url = route.url, let json = try JSONSerialization.jsonObject(with: await request(url)) as? Object,
               let items = json["data"] as? [Object] else { throw AnimeServiceError.invalidResponse }
         return catalogItems(items)
+    }
+
+    func schedule(forceRefresh: Bool = false) async throws -> [DayOfWeek: [AnimeScheduleItem]] {
+        if !forceRefresh, let cached = scheduleCache, Date().timeIntervalSince(cached.date) < 600 {
+            return cached.data
+        }
+
+        var rawEntries: [Object] = []
+        if let data = try? await requestPath("/schedule/__data.json?x-sveltekit-invalidated=01"),
+           let page = try? MiruroPage(data),
+           let entries = page.field("entries") as? [Object], !entries.isEmpty {
+            rawEntries = entries
+        } else {
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+            cal.firstWeekday = 2
+            let now = Date()
+            let comps = cal.dateComponents([.yearForWeekOfYear, .weekOfYear], from: now)
+            let weekStart = Int((cal.date(from: comps) ?? now).timeIntervalSince1970)
+            let data = try await requestPath("/api/schedule?startAt=\(weekStart)&track=all")
+            if let arr = try? JSONSerialization.jsonObject(with: data) as? [Object] {
+                rawEntries = arr
+            }
+        }
+
+        guard !rawEntries.isEmpty else { throw AnimeServiceError.emptyData }
+
+        var vnCalendar = Calendar(identifier: .gregorian)
+        if let tz = TimeZone(identifier: "Asia/Ho_Chi_Minh") {
+            vnCalendar.timeZone = tz
+        }
+        let formatter = DateFormatter()
+        formatter.calendar = vnCalendar
+        formatter.timeZone = vnCalendar.timeZone
+        formatter.dateFormat = "HH:mm"
+
+        let nowEpoch = Date().timeIntervalSince1970
+        var grouped: [DayOfWeek: [AnimeScheduleItem]] = [:]
+        var seenPerDay: [DayOfWeek: Set<String>] = [:]
+
+        for entry in rawEntries {
+            guard let media = entry["media"] as? Object,
+                  let parsedAnime = catalogItems([media]).first else { continue }
+            let airingAt = (entry["airingAt"] as? NSNumber)?.doubleValue ?? 0
+            guard airingAt > 0 else { continue }
+            let airDate = Date(timeIntervalSince1970: airingAt)
+            let weekday = vnCalendar.component(.weekday, from: airDate)
+            guard let day = DayOfWeek(rawValue: weekday) else { continue }
+
+            let epNum = (entry["episode"] as? NSNumber)?.intValue ?? 0
+            let dedupKey = "\(parsedAnime.id):\(epNum)"
+            guard seenPerDay[day, default: []].insert(dedupKey).inserted else { continue }
+
+            let timeString = formatter.string(from: airDate)
+            let epText = epNum > 0 ? "Tập \(epNum)" : parsedAnime.episodeText
+            let statusText = airingAt <= nowEpoch ? "Đã chiếu" : "Sắp chiếu"
+            let itemID = (entry["id"] as? String) ?? "\(parsedAnime.id)-\(epNum)-\(Int(airingAt))"
+
+            grouped[day, default: []].append(
+                AnimeScheduleItem(
+                    id: itemID,
+                    anime: parsedAnime,
+                    airTime: timeString,
+                    pubTimeFormat: timeString,
+                    expectedEpisode: epText,
+                    statusText: statusText,
+                    dayOfWeek: day
+                )
+            )
+        }
+
+        guard !grouped.values.allSatisfy(\.isEmpty) else { throw AnimeServiceError.emptyData }
+        scheduleCache = (Date(), grouped)
+        return grouped
     }
 
     func detail(_ anime: Anime) async throws -> AnimeDetail {
@@ -530,24 +774,15 @@ final class MiruroProvider: MovieSourceProviding {
             return cached.detail
         }
         let rebasedURL = rebaseToActiveHost(anime.url)
-        let page = try await watchPage(rebasedURL, number: "1")
-        var detail = try detail(from: page, anime: anime)
-
-        // Fallback to /api/episodes if watchPage chunk omitted episodes
-        if !usesExternalSession, detail.episodes.isEmpty {
-            var epRoute = URLComponents(url: activeBaseURL.appendingPathComponent("api/episodes"), resolvingAgainstBaseURL: false)!
-            epRoute.queryItems = [.init(name: "id", value: mediaID)]
-            if let epURL = epRoute.url,
-               let epData = try? await request(epURL),
-               let epJSON = try? JSONSerialization.jsonObject(with: epData) as? Object,
-               let rows = epJSON["episodes"] as? [Object] ?? (epJSON["data"] as? [Object]) {
-                let fallbackEpisodes = parseEpisodeRows(rows, baseWatchURL: anime.url)
-                if !fallbackEpisodes.isEmpty {
-                    detail = AnimeDetail(title: detail.title, posterURL: detail.posterURL, bannerURL: detail.bannerURL,
-                                         summary: detail.summary, info: detail.info, episodes: fallbackEpisodes)
-                }
-            }
-        }
+        let (page, canonicalURL) = try await watchPage(rebasedURL, number: "1")
+        let canonicalAnime = Anime(
+            title: anime.title, subtitle: anime.subtitle, url: canonicalURL,
+            imageURL: anime.imageURL, bannerURL: anime.bannerURL,
+            episodeText: anime.episodeText, quality: anime.quality,
+            score: anime.score, summary: anime.summary, info: anime.info,
+            source: .miruro, catalogLabel: anime.catalogLabel
+        )
+        let detail = try detail(from: page, anime: canonicalAnime)
 
         if let first = detail.episodes.first(where: { $0.number == 1 }) {
             let options = streams(from: page, episode: 1)
@@ -567,14 +802,46 @@ final class MiruroProvider: MovieSourceProviding {
         guard let media = page.field("media") as? Object else { throw AnimeServiceError.emptyData }
         let decoded = (page.field("episodesData") as? Object) ?? page.chunkMatching { $0["episodes"] is [Object] }
         let items = decoded?["episodes"] as? [Object] ?? []
-        let episodes = parseEpisodeRows(items, baseWatchURL: anime.url)
-        let cover = media["coverImage"] as? Object
-        return AnimeDetail(title: title(media) ?? anime.title,
-                           posterURL: Self.remoteURL(cover?["large"]) ?? anime.imageURL,
-                           bannerURL: Self.remoteURL(media["bannerImage"]) ?? anime.bannerURL,
-                           summary: (media["description"] as? String ?? anime.summary).replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression),
-                           info: [media["format"] as? String, (media["seasonYear"] as? Int).map(String.init)].compactMap { $0 }.joined(separator: " · "),
-                           episodes: episodes)
+        var episodes = parseEpisodeRows(items, baseWatchURL: anime.url)
+
+        if episodes.isEmpty {
+            let counts = (media["episodeCounts"] as? Object) ?? (media["episode_counts"] as? Object)
+            let maxCount = [
+                (counts?["sub"] as? NSNumber)?.intValue ?? 0,
+                (counts?["raw"] as? NSNumber)?.intValue ?? 0,
+                (counts?["dub"] as? NSNumber)?.intValue ?? 0,
+                (media["episodes"] as? NSNumber)?.intValue ?? 0,
+                (media["episodeCount"] as? NSNumber)?.intValue ?? 0
+            ].max() ?? 0
+            if maxCount > 0 {
+                let capped = min(maxCount, 2000)
+                let format = (media["format"] as? String ?? "").uppercased()
+                episodes = (1...capped).compactMap { num -> Episode? in
+                    guard var route = URLComponents(url: anime.url, resolvingAgainstBaseURL: false) else { return nil }
+                    route.queryItems = [.init(name: "ep", value: String(num))]
+                    guard let epURL = route.url else { return nil }
+                    let label = (capped == 1 && format == "MOVIE") ? "Full Movie" : "Tập \(num)"
+                    return Episode(title: label, url: epURL, number: num, season: "Miruro", source: .miruro)
+                }
+            }
+        }
+
+        let cover = (media["coverImage"] as? Object) ?? (media["cover_image"] as? Object)
+        let poster = Self.remoteURL(cover?["extraLarge"] ?? cover?["large"] ?? media["coverUrl"] ?? media["cover_url"]) ?? anime.imageURL
+        let banner = Self.remoteURL(media["bannerImage"] ?? media["backgroundImage"] ?? media["banner_url"] ?? media["background_url"]) ?? anime.bannerURL ?? poster
+        let format = media["format"] as? String
+        let year = ((media["seasonYear"] ?? media["season_year"]) as? NSNumber)?.intValue.description
+        let score = ((media["averageScore"] ?? media["average_score"]) as? NSNumber).map { String(format: "★ %.1f", $0.doubleValue > 10 ? $0.doubleValue / 10 : $0.doubleValue) }
+        let infoText = [format, year, score].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+
+        return AnimeDetail(
+            title: title(media) ?? anime.title,
+            posterURL: poster,
+            bannerURL: banner,
+            summary: (media["description"] as? String ?? anime.summary).replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression),
+            info: infoText,
+            episodes: episodes
+        )
     }
 
     private func parseEpisodeRows(_ items: [Object], baseWatchURL: URL) -> [Episode] {
@@ -587,10 +854,15 @@ final class MiruroProvider: MovieSourceProviding {
             route.queryItems = [.init(name: "ep", value: number.stringValue)]
             guard let url = route.url else { return nil }
             let label = "Tập " + number.stringValue
-            let name = row["title"] as? String
-            return Episode(title: name.flatMap { $0.isEmpty ? nil : label + " · " + $0 } ?? label,
-                           url: url, number: Int(exactly: number.doubleValue), season: "Miruro",
-                           source: .miruro)
+            let name = (row["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasDistinctName = name.map { !$0.isEmpty && $0.caseInsensitiveCompare("Episode \(number.stringValue)") != .orderedSame } ?? false
+            return Episode(
+                title: hasDistinctName ? "\(label) · \(name!)" : label,
+                url: url,
+                number: Int(exactly: number.doubleValue),
+                season: "Miruro",
+                source: .miruro
+            )
         }
     }
 
@@ -614,7 +886,7 @@ final class MiruroProvider: MovieSourceProviding {
                 options = streams(from: json, episode: number)
             }
             if options.isEmpty, !usesExternalSession {
-                if let page = try? await watchPage(rebaseToActiveHost(episode.url), number: rawNumber) {
+                if let (page, _) = try? await watchPage(rebaseToActiveHost(episode.url), number: rawNumber) {
                     options = streams(from: page, episode: number)
                 }
             }
@@ -645,8 +917,6 @@ final class MiruroProvider: MovieSourceProviding {
         let order = data["providerOrder"] as? [String] ?? []
         let config = data["config"] as? [String: Object] ?? [:]
 
-        // First pass: gather all subtitles across sibling providers so providers without
-        // own subtitles (e.g. `bee`) inherit Vietnamese/English softsubs from `sun`/`hop`.
         var sharedCaptions: [RemoteCaption] = []
         var sharedCaptionURLs = Set<URL>()
         for row in tracks {
@@ -655,7 +925,7 @@ final class MiruroProvider: MovieSourceProviding {
                     (provider["servers"] as? [Object])?.first?["headers"] as? [String: String] ?? [:]
                 )
                 for subtitle in provider["subtitles"] as? [Object] ?? [] {
-                    guard let url = Self.remoteURL(subtitle["file"]),
+                    guard let url = Self.remoteURL(subtitle["file"] ?? subtitle["url"]),
                           let label = subtitle["label"] as? String,
                           sharedCaptionURLs.insert(url).inserted else { continue }
                     let lang = subtitle["language"] as? String ?? ""
@@ -668,9 +938,8 @@ final class MiruroProvider: MovieSourceProviding {
 
         var seen = Set<URL>()
         var options: [NativeStream] = []
-        // Soft subs first, then subtitled video and dubbed audio.
         for track in ["ssub", "sub", "dub", "raw"] {
-            for row in tracks where row["track"] as? String == track {
+            for row in tracks where (row["track"] as? String)?.lowercased() == track {
                 let providers = row["providers"] as? [Object] ?? []
                 func priority(_ provider: Object) -> Int {
                     order.firstIndex(of: provider["provider"] as? String ?? "") ?? order.count
@@ -681,7 +950,8 @@ final class MiruroProvider: MovieSourceProviding {
                     for (serverIdx, server) in (provider["servers"] as? [Object] ?? []).enumerated() {
                         let baseHeaders = Self.extractSafeHeaders(server["headers"] as? [String: String] ?? [:])
                         var ownCaptions = (provider["subtitles"] as? [Object] ?? []).compactMap { subtitle -> RemoteCaption? in
-                            guard let url = Self.remoteURL(subtitle["file"]), let label = subtitle["label"] as? String else { return nil }
+                            guard let url = Self.remoteURL(subtitle["file"] ?? subtitle["url"]),
+                                  let label = subtitle["label"] as? String else { return nil }
                             return RemoteCaption(title: label, language: subtitle["language"] as? String ?? "",
                                                  url: url, headers: Self.cdnHeaders(for: url, existing: baseHeaders))
                         }
@@ -692,7 +962,8 @@ final class MiruroProvider: MovieSourceProviding {
                             let extra = sharedCaptions.filter { ownURLs.insert($0.url).inserted }
                             ownCaptions = Self.sortCaptionsVietnameseFirst(ownCaptions + extra)
                         }
-                        let serverTitle = (server["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let serverTitle = ((server["name"] as? String) ?? (server["server"] as? String))?
+                            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         let trackBadge: String = {
                             switch track {
                             case "ssub": return "SoftSub"
@@ -704,7 +975,8 @@ final class MiruroProvider: MovieSourceProviding {
                         let displayProvider = providerName.isEmpty ? "Server \(serverIdx + 1)" : providerName.capitalized
                         let label = serverTitle.isEmpty ? "\(displayProvider) · \(trackBadge)" : "\(displayProvider) (\(serverTitle)) · \(trackBadge)"
                         for stream in server["streams"] as? [Object] ?? [] {
-                            guard ["hls", "mp4"].contains(stream["format"] as? String ?? ""),
+                            let format = (stream["format"] as? String ?? "").lowercased()
+                            guard format.isEmpty || ["hls", "mp4", "m3u8"].contains(format),
                                   let url = Self.remoteURL(stream["url"]), seen.insert(url).inserted else { continue }
                             let finalHeaders = Self.cdnHeaders(for: url, existing: baseHeaders)
                             options.append(NativeStream(url: url, headers: finalHeaders, captions: ownCaptions, label: label))
@@ -723,8 +995,6 @@ final class MiruroProvider: MovieSourceProviding {
         }
     }
 
-    /// Supply known Miruro CDN Origin/Referer defaults ONLY when the host matches a real CDN
-    /// and the server response omitted them. Never mutates unknown/fixture hosts.
     private static func cdnHeaders(for url: URL, existing: [String: String]) -> [String: String] {
         guard let host = url.host?.lowercased() else { return existing }
         let hasOrigin = existing.keys.contains { $0.lowercased() == "origin" }
@@ -809,8 +1079,6 @@ final class MiruroProvider: MovieSourceProviding {
                   id.range(of: #"^[A-Za-z0-9_-]{1,100}$"#, options: .regularExpression) != nil,
                   let title = title(row), seen.insert(id).inserted else { return nil }
             let names = row["title"] as? Object
-            // Miruro displays the selected language but canonicalizes watch URLs
-            // using the shorter English/Romaji title, with English winning ties.
             let candidates = [names?["english"], names?["romaji"]].compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             let routeTitle = candidates.min { $0.utf16.count < $1.utf16.count } ?? title
             let slug = routeTitle.folding(options: .diacriticInsensitive, locale: Locale(identifier: "en_US"))
@@ -819,13 +1087,32 @@ final class MiruroProvider: MovieSourceProviding {
                 .replacingOccurrences(of: #"[\s-]+"#, with: "-", options: .regularExpression)
             var url = activeBaseURL.appendingPathComponent("watch").appendingPathComponent(id)
             if !slug.isEmpty && slug != id { url.appendPathComponent(slug) }
-            let count = (row["episode"] ?? row["episodeCount"] ?? row["episode_count"]) as? NSNumber
-            return Anime(title: title, url: url, imageURL: Self.remoteURL(row["coverUrl"] ?? row["cover_url"]),
-                         bannerURL: Self.remoteURL(row["backdropUrl"] ?? row["backgroundUrl"] ?? row["banner_url"] ?? row["background_url"]),
-                         episodeText: count.map { "Tập " + $0.stringValue } ?? "", quality: row["format"] as? String ?? "",
-                         score: ((row["averageScore"] ?? row["average_score"]) as? NSNumber).map { String(format: "%.1f", $0.doubleValue / 10) } ?? "",
-                         summary: (row["description"] as? String ?? "").replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression),
-                         source: .miruro)
+
+            let counts = (row["episodeCounts"] as? Object) ?? (row["episode_counts"] as? Object)
+            let latestEp = (row["episode"] as? NSNumber)?.intValue
+                ?? (counts?["sub"] as? NSNumber)?.intValue
+                ?? (counts?["raw"] as? NSNumber)?.intValue
+                ?? (counts?["dub"] as? NSNumber)?.intValue
+            let totalEp = ((row["episodeCount"] ?? row["episode_count"]) as? NSNumber)?.intValue
+            let epText: String = {
+                if let latestEp, latestEp > 0 { return "Tập \(latestEp)" }
+                if let totalEp, totalEp > 0 { return "Tập \(totalEp)" }
+                return ""
+            }()
+            let rawScore = ((row["averageScore"] ?? row["average_score"]) as? NSNumber)?.doubleValue
+            let scoreStr = rawScore.flatMap { $0 > 0 ? String(format: "%.1f", $0 > 10 ? $0 / 10 : $0) : nil } ?? ""
+
+            return Anime(
+                title: title,
+                url: url,
+                imageURL: Self.remoteURL(row["coverUrl"] ?? row["cover_url"]),
+                bannerURL: Self.remoteURL(row["backdropUrl"] ?? row["backgroundUrl"] ?? row["banner_url"] ?? row["background_url"]),
+                episodeText: epText,
+                quality: row["format"] as? String ?? "",
+                score: scoreStr,
+                summary: (row["description"] as? String ?? "").replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression),
+                source: .miruro
+            )
         }
     }
 
@@ -844,16 +1131,21 @@ final class MiruroProvider: MovieSourceProviding {
         return true
     }
 
+    private func stripQueryAndFragment(_ url: URL) -> URL {
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        comps.query = nil
+        comps.fragment = nil
+        return comps.url ?? url
+    }
+
     private func rebaseToActiveHost(_ url: URL) -> URL {
         guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
         comps.host = activeBaseURL.host
         return comps.url ?? url
     }
 
-    private func watchPage(_ url: URL, number: String) async throws -> MiruroPage {
-        var pageURL = url
-        // Older saved cards may carry a noncanonical slug. SvelteKit can
-        // return a JSON redirect instead of following it as an HTTP redirect.
+    private func watchPage(_ url: URL, number: String) async throws -> (MiruroPage, URL) {
+        var pageURL = stripQueryAndFragment(url)
         for _ in 0..<3 {
             var route = URLComponents(url: pageURL.appendingPathComponent("__data.json"), resolvingAgainstBaseURL: false)!
             route.queryItems = [.init(name: "ep", value: number), .init(name: "x-sveltekit-invalidated", value: "01")]
@@ -861,13 +1153,18 @@ final class MiruroProvider: MovieSourceProviding {
             if let packet = try? JSONSerialization.jsonObject(with: data) as? Object,
                packet["type"] as? String == "redirect" {
                 guard let location = packet["location"] as? String,
-                      let next = URL(string: location, relativeTo: pageURL)?.absoluteURL,
-                      watchRoute(next), next.pathComponents[2] == url.pathComponents[2],
-                      next.path != pageURL.path else { throw AnimeServiceError.invalidResponse }
+                      let rawNext = URL(string: location, relativeTo: pageURL)?.absoluteURL else {
+                    throw AnimeServiceError.invalidResponse
+                }
+                let next = stripQueryAndFragment(rawNext)
+                guard watchRoute(next), next.pathComponents[2] == pageURL.pathComponents[2],
+                      next.path != pageURL.path else {
+                    throw AnimeServiceError.invalidResponse
+                }
                 pageURL = next
                 continue
             }
-            return try MiruroPage(data)
+            return (try MiruroPage(data), pageURL)
         }
         throw AnimeServiceError.invalidResponse
     }
@@ -881,55 +1178,39 @@ final class MiruroProvider: MovieSourceProviding {
         return path
     }
 
+    private func requestPath(_ path: String) async throws -> Data {
+        guard let url = URL(string: path, relativeTo: activeBaseURL)?.absoluteURL else {
+            throw AnimeServiceError.invalidURL
+        }
+        return try await request(url)
+    }
+
     private func requestBatch(paths: [String]) async throws -> [String: Data] {
         #if canImport(WebKit) && canImport(UIKit)
-        if !usesExternalSession, Date() < preferWebBridgeUntil {
+        if !usesExternalSession {
             let map = try await MiruroWebBridge.shared.fetchBatch(paths: paths)
             activeBaseURL = MiruroWebBridge.shared.activeOrigin
             var results: [String: Data] = [:]
             for (path, entry) in map where (200..<300).contains(entry.status) && !MiruroWebBridge.looksLikeCloudflare(entry.body) {
                 results[path] = Data(entry.body.utf8)
             }
-            if !results.isEmpty { return results }
+            return results
         }
         #endif
 
         var results: [String: Data] = [:]
-        var hitCloudflare = false
-        await withTaskGroup(of: (String, Data?, Bool).self) { group in
+        await withTaskGroup(of: (String, Data?).self) { group in
             for path in paths {
                 guard let url = URL(string: path, relativeTo: activeBaseURL)?.absoluteURL else { continue }
                 group.addTask { [weak self] in
-                    guard let self else { return (path, nil, false) }
-                    do {
-                        let data = try await self.directSessionRequest(url)
-                        return (path, data, false)
-                    } catch AnimeServiceError.http(let status) where status == 403 || status == 503 || status == 429 {
-                        return (path, nil, true)
-                    } catch {
-                        return (path, nil, false)
-                    }
+                    guard let self else { return (path, nil) }
+                    return (path, try? await self.directSessionRequest(url))
                 }
             }
-            for await (path, data, blocked) in group {
+            for await (path, data) in group {
                 if let data { results[path] = data }
-                if blocked { hitCloudflare = true }
             }
         }
-
-        if !results.isEmpty && !hitCloudflare { return results }
-
-        #if canImport(WebKit) && canImport(UIKit)
-        if !usesExternalSession {
-            preferWebBridgeUntil = Date().addingTimeInterval(300)
-            let map = try await MiruroWebBridge.shared.fetchBatch(paths: paths)
-            activeBaseURL = MiruroWebBridge.shared.activeOrigin
-            for (path, entry) in map where (200..<300).contains(entry.status) && !MiruroWebBridge.looksLikeCloudflare(entry.body) {
-                results[path] = Data(entry.body.utf8)
-            }
-            return results
-        }
-        #endif
         return results
     }
 
@@ -946,7 +1227,7 @@ final class MiruroProvider: MovieSourceProviding {
         guard (200..<300).contains(http.statusCode) else { throw AnimeServiceError.http(http.statusCode) }
         guard let finalHost = http.url?.host?.lowercased(),
               Self.mirrorHosts.contains(finalHost),
-              data.count <= 8 * 1024 * 1024 else { throw AnimeServiceError.invalidResponse }
+              data.count <= 12 * 1024 * 1024 else { throw AnimeServiceError.invalidResponse }
         if !usesExternalSession,
            let head = String(data: data.prefix(512), encoding: .utf8)?.lowercased(),
            head.contains("just a moment") || head.contains("cf-browser-verification") {
@@ -957,37 +1238,13 @@ final class MiruroProvider: MovieSourceProviding {
 
     private func request(_ url: URL) async throws -> Data {
         #if canImport(WebKit) && canImport(UIKit)
-        if !usesExternalSession, Date() < preferWebBridgeUntil {
+        if !usesExternalSession {
             let data = try await MiruroWebBridge.shared.fetch(path: relativePath(for: url))
             activeBaseURL = MiruroWebBridge.shared.activeOrigin
             return data
         }
         #endif
-
-        do {
-            return try await directSessionRequest(url)
-        } catch let error {
-            #if canImport(WebKit) && canImport(UIKit)
-            if !usesExternalSession {
-                let shouldBridge: Bool
-                switch error {
-                case AnimeServiceError.http(let status):
-                    shouldBridge = (status == 403 || status == 503 || status == 429)
-                case AnimeServiceError.invalidResponse:
-                    shouldBridge = true
-                default:
-                    shouldBridge = false
-                }
-                if shouldBridge {
-                    preferWebBridgeUntil = Date().addingTimeInterval(300)
-                    let data = try await MiruroWebBridge.shared.fetch(path: relativePath(for: url))
-                    activeBaseURL = MiruroWebBridge.shared.activeOrigin
-                    return data
-                }
-            }
-            #endif
-            throw error
-        }
+        return try await directSessionRequest(url)
     }
 
     private static func remoteURL(_ value: Any?) -> URL? {
