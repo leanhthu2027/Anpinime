@@ -248,13 +248,18 @@ struct PlayerView: View {
         ZStack {
             Group {
                 if artworkURL != nil { RemoteImage(url: artworkURL) }
-                else { Image("AppLogo").resizable().scaledToFill() }
+                else {
+                    ZStack {
+                        LinearGradient(colors: [.anpinimeSurface, .anpinimeBackground], startPoint: .topLeading, endPoint: .bottomTrailing)
+                        RadialGradient(colors: [.anpinimeAccent.opacity(0.18), .clear], center: .center, startRadius: 10, endRadius: max(size.width, size.height) * 0.5)
+                    }
+                }
             }
             .frame(width: size.width, height: size.height).clipped()
             .overlay(Color.black.opacity(0.44))
             LinearGradient(colors: [.black.opacity(0.2), .black.opacity(0.1), .black.opacity(0.95)], startPoint: .top, endPoint: .bottom)
             VStack(spacing: 16) {
-                Text("ANPINIME").font(.system(size: 11, weight: .bold, design: .rounded)).tracking(6).foregroundColor(.white.opacity(0.65))
+                AnPinimeWordmark(size: 16, showShadow: true)
                 PulsingMovieTitle(title: title, size: size.width > 600 ? 40 : 30)
                 Text(current.displayTitle).font(.subheadline.weight(.medium)).foregroundColor(.white.opacity(0.7))
             }.padding(.horizontal, 36).opacity(playback.duration > 0 ? 0 : 1)

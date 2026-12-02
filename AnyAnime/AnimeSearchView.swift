@@ -170,7 +170,7 @@ private struct SearchResultRow: View {
                 Text([anime.episodeText, anime.quality].filter { !$0.isEmpty }.joined(separator: " • "))
                     .font(.caption).foregroundStyle(.secondary)
                 if !anime.score.isEmpty {
-                    Label(anime.score, systemImage: "star.fill").font(.caption).foregroundStyle(.yellow)
+                    Label(anime.score, systemImage: "star.fill").font(.caption).foregroundStyle(Color.anpinimeGold)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -179,7 +179,8 @@ private struct SearchResultRow: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
-        .background(RoundedRectangle(cornerRadius: 16).fill(Color.secondary.opacity(0.09)))
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color.anpinimeSurface.opacity(0.88)))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.07), lineWidth: 1))
         .contentShape(Rectangle())
     }
 }

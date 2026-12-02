@@ -1,3 +1,4 @@
+// AnyAnime/CinemaGlass.swift
 import SwiftUI
 
 extension View {
@@ -5,14 +6,18 @@ extension View {
     func cinemaGlass(cornerRadius: CGFloat = 24, interactive: Bool = false, selected: Bool = false) -> some View {
         if #available(iOS 26.0, *) {
             if interactive {
-                self.glassEffect(.regular.tint(selected ? .anpinimeAccent.opacity(0.35) : .clear).interactive(),
+                self.glassEffect(.regular.tint(selected ? .anpinimeAccent.opacity(0.32) : .clear).interactive(),
                                  in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             } else {
-                self.glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                self.glassEffect(.regular.tint(selected ? .anpinimeAccent.opacity(0.24) : .clear),
+                                 in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             }
         } else {
             self.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: cornerRadius).stroke(.white.opacity(selected ? 0.35 : 0.13)))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .stroke(selected ? Color.anpinimeAccent.opacity(0.6) : Color.white.opacity(0.13), lineWidth: 1)
+                )
         }
     }
 }

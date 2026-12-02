@@ -13,12 +13,20 @@ struct AppSettingsView: View {
     var body: some View {
         Form {
             Section {
-                VStack(spacing: 10) {
-                    Image("AppLogo").resizable().scaledToFit().frame(width: 120, height: 120)
-                    Text("AnPinime").font(.largeTitle.bold())
+                VStack(spacing: 12) {
+                    AnPinimeWordmark(size: 36, showShadow: true)
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [.anpinimeAccentDeep, .anpinimeAccent, .anpinimeWordmarkWhite],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: 60, height: 3)
                     Text("Anime và điện ảnh. Một nơi dành cho bạn.")
-                        .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
-                }.frame(maxWidth: .infinity).padding(.vertical, 16)
+                        .font(.subheadline).foregroundColor(.anpinimeTextSecondary).multilineTextAlignment(.center)
+                }.frame(maxWidth: .infinity).padding(.vertical, 18)
             }
             Section("Trải nghiệm xem") {
                 Toggle("PiP khi rời ứng dụng", isOn: $automaticPiP)

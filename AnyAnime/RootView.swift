@@ -11,7 +11,13 @@ enum AppLibrary: String, CaseIterable, Identifiable {
         case .aiDrama: return "Phim AI"
         }
     }
-    var logoName: String { self == .movie ? "MovieLogo" : "AppLogo" }
+    var transitionLabel: String {
+        switch self {
+        case .anime: return "ANIME"
+        case .movie: return "ĐIỆN ẢNH"
+        case .aiDrama: return "PHIM AI"
+        }
+    }
 }
 
 #if DEBUG
@@ -121,8 +127,8 @@ struct RootView: View {
     private func chooseLibrary(_ library: AppLibrary) {
         guard transition == nil else { return }
         NotificationCenter.default.post(name: Notification.Name("AnPinime.libraryWillChange"), object: nil)
-        let old = selectedLibrary.logoName
-        let new = library.logoName
+        let old = selectedLibrary.transitionLabel
+        let new = library.transitionLabel
         selectedLibraryTab = 0
         if old == new {
             selectedLibraryRaw = library.rawValue
@@ -132,12 +138,12 @@ struct RootView: View {
         }
         transition = (old, new)
         transitionTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: reduceMotion ? 150_000_000 : 400_000_000)
+            try? await Task.sleep(nanoseconds: reduceMotion ? 120_000_000 : 280_000_000)
             guard !Task.isCancelled else { return }
             selectedLibraryRaw = library.rawValue
             activateSource(for: library)
             enteredLibrary = true
-            try? await Task.sleep(nanoseconds: reduceMotion ? 200_000_000 : 700_000_000)
+            try? await Task.sleep(nanoseconds: reduceMotion ? 180_000_000 : 440_000_000)
             guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.18)) { transition = nil }
         }
@@ -188,22 +194,40 @@ struct LibraryChoiceView: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack {
-                LinearGradient(colors: [Color(red: 0.10, green: 0.04, blue: 0.21), .black, Color(red: 0.03, green: 0.09, blue: 0.16)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea()
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.15, green: 0.03, blue: 0.06),
+                        Color.anpinimeBackground,
+                        Color(red: 0.05, green: 0.06, blue: 0.10)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ).ignoresSafeArea()
                 ScrollView {
                     VStack(spacing: 24) {
-                        Image("AppLogo").resizable().scaledToFit().frame(width: 100, height: 100)
-                        VStack(spacing: 9) {
-                            Text("AnPinime").font(.system(size: 36, weight: .heavy, design: .rounded))
-                            Text("Hôm nay bạn muốn xem gì?").font(.title3).foregroundStyle(.secondary)
+                        VStack(spacing: 12) {
+                            AnPinimeWordmark(size: 42, showShadow: true)
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [.anpinimeAccentDeep, .anpinimeAccent, .anpinimeWordmarkWhite],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
+                                .frame(width: 68, height: 3.5)
+                            Text("Hôm nay bạn muốn xem gì?")
+                                .font(.title3)
+                                .foregroundStyle(Color.anpinimeTextSecondary)
+                                .padding(.top, 2)
                         }
                         VStack(spacing: 14) {
                             choice(.anime, subtitle: "Khám phá thế giới hoạt hình", icon: "sparkles.tv", color: .anpinimeAccent)
-                            choice(.movie, subtitle: "Phim lẻ, phim bộ • Chọn nguồn riêng", icon: "film.stack", color: .cyan)
-                            choice(.aiDrama, subtitle: "Khám phá những câu chuyện AI", icon: "sparkles", color: .purple)
+                            choice(.movie, subtitle: "Phim lẻ, phim bộ • Chọn nguồn riêng", icon: "film.stack", color: .anpinimeWordmarkRed)
+                            choice(.aiDrama, subtitle: "Khám phá những câu chuyện AI", icon: "sparkles", color: Color(red: 0.99, green: 0.45, blue: 0.52))
                         }.frame(maxWidth: 480)
                         Text("Một nơi dành cho những bộ phim bạn yêu thích.")
-                            .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                            .font(.footnote).foregroundStyle(Color.anpinimeTextSecondary).multilineTextAlignment(.center)
                     }
                     .padding(24)
                     .frame(maxWidth: .infinity)
@@ -287,13 +311,17 @@ struct HomeView: View {
                 .ignoresSafeArea(edges: .top)
             }
         }
+        .background(Color.anpinimeBackground.ignoresSafeArea())
         .navigationBarHidden(true)
         .overlay(alignment: .top) {
             HStack {
                 HStack(spacing: 10) {
                     Button { onChooseLibrary?() } label: {
-                        Image(service.source.isMovie ? "MovieLogo" : "AppLogo").resizable().scaledToFit().frame(width: 34, height: 34)
-                    }.accessibilityLabel("Đổi thư viện")
+                        AnPinimeWordmark(size: 21, showShadow: true)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Đổi thư viện")
                     let sources: [ContentSource] = service.source.isMovie ? [.film4k, .aether, .kkphim] : [.anime, .miruro]
                     Menu {
                         ForEach(sources) { source in
@@ -303,8 +331,18 @@ struct HomeView: View {
                             .accessibilityIdentifier((service.source.isMovie ? "movie" : "anime") + ".source." + source.rawValue)
                         }
                     } label: {
-                        HStack(spacing: 5) { Text(service.source.title).font(.caption.weight(.semibold)); Image(systemName: "chevron.down").font(.caption2) }
-                            .padding(.horizontal, 10).padding(.vertical, 8).cinemaGlass(cornerRadius: 16, interactive: true)
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(Color.anpinimeAccent)
+                                .frame(width: 6, height: 6)
+                            Text(service.source.title)
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.anpinimeWordmarkWhite)
+                            Image(systemName: "chevron.down")
+                                .font(.caption2)
+                                .foregroundColor(.anpinimeTextSecondary)
+                        }
+                        .padding(.horizontal, 11).padding(.vertical, 8).cinemaGlass(cornerRadius: 16, interactive: true)
                     }
                     .accessibilityIdentifier(service.source.isMovie ? "movie.source.choose" : "anime.source.choose")
                     .accessibilityLabel(service.source.isMovie ? "Nguồn phim" : "Nguồn anime")
@@ -345,9 +383,9 @@ struct FeaturedCarouselView: View {
             if items.count > 1 {
                 HStack(spacing: 6) {
                     ForEach(0..<items.count, id: \.self) { index in
-                        Circle()
-                            .fill(index == selection ? Color.white : Color.white.opacity(0.32))
-                            .frame(width: index == selection ? 7 : 6, height: index == selection ? 7 : 6)
+                        Capsule()
+                            .fill(index == selection ? Color.anpinimeAccent : Color.white.opacity(0.32))
+                            .frame(width: index == selection ? 18 : 6, height: 5)
                             .animation(.easeInOut(duration: 0.2), value: selection)
                     }
                 }
@@ -420,12 +458,12 @@ struct FeaturedHeroCard: View {
 
             LinearGradient(
                 stops: [
-                    .init(color: .black.opacity(0.45), location: 0.0),
+                    .init(color: Color.anpinimeBackground.opacity(0.50), location: 0.0),
                     .init(color: .clear, location: 0.22),
                     .init(color: .clear, location: 0.42),
-                    .init(color: .black.opacity(0.62), location: 0.68),
-                    .init(color: .black.opacity(0.92), location: 0.86),
-                    .init(color: .black, location: 1.0)
+                    .init(color: Color.anpinimeBackground.opacity(0.66), location: 0.68),
+                    .init(color: Color.anpinimeBackground.opacity(0.94), location: 0.86),
+                    .init(color: Color.anpinimeBackground, location: 1.0)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
@@ -464,7 +502,7 @@ struct FeaturedHeroCard: View {
                             .foregroundColor(.black)
                             .padding(.horizontal, 11)
                             .padding(.vertical, 5)
-                            .background(Color(red: 0.96, green: 0.77, blue: 0.09), in: Capsule())
+                            .background(Color.anpinimeGold, in: Capsule())
                     }
 
                     Text(ContentDisplayText.sourceLabels(qualityBadgeText))
@@ -473,7 +511,7 @@ struct FeaturedHeroCard: View {
                         .lineLimit(1)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 5)
-                        .background(Color(red: 0.08, green: 0.52, blue: 0.96), in: Capsule())
+                        .background(Color.anpinimeAccent, in: Capsule())
                 }
                 .padding(.top, 2)
 
@@ -559,8 +597,8 @@ struct AnimeCard: View {
                     .cornerRadius(9)
                 if !anime.episodeText.isEmpty || !anime.quality.isEmpty {
                     HStack(spacing: 4) {
-                        if !anime.episodeText.isEmpty { Badge(text: anime.episodeText, color: .red) }
-                        if !anime.quality.isEmpty { Badge(text: anime.quality, color: .blue) }
+                        if !anime.episodeText.isEmpty { Badge(text: anime.episodeText, color: .anpinimeAccent) }
+                        if !anime.quality.isEmpty { Badge(text: anime.quality, color: .anpinimeSurface) }
                     }
                     .padding(6)
                 }
@@ -573,7 +611,7 @@ struct AnimeCard: View {
             if !anime.score.isEmpty {
                 Label(anime.score, systemImage: "star.fill")
                     .font(.caption2)
-                    .foregroundColor(.yellow)
+                    .foregroundColor(.anpinimeGold)
             }
         }
         .frame(width: 132, alignment: .topLeading)
@@ -745,19 +783,19 @@ struct Badge: View {
             .background(color.opacity(0.92))
             .foregroundColor(.white)
             .cornerRadius(4)
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.16), lineWidth: 0.6))
             .lineLimit(1)
     }
 }
 
 struct LoadingView: View {
-    @EnvironmentObject private var service: AnimeService
     let text: String
     var body: some View {
         ZStack {
-            Color(red: 0.025, green: 0.02, blue: 0.055).ignoresSafeArea()
-            VStack(spacing: 12) {
-                AnimatedListLoader(movie: service.source.isMovie).frame(width: 210, height: 210).blendMode(.screen)
-                Text(text).font(.subheadline).foregroundColor(.white.opacity(0.65))
+            Color.anpinimeBackground.ignoresSafeArea()
+            VStack(spacing: 16) {
+                AnPinimeSpinner(size: 40, lineWidth: 4)
+                Text(text).font(.subheadline).foregroundColor(.anpinimeTextSecondary)
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -776,7 +814,7 @@ struct EmptyStateView: View {
             Text(title).font(.headline)
             Text(ContentDisplayText.sourceLabels(message)).font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
             if let actionTitle, let action {
-                Button(actionTitle, action: action).buttonStyle(.borderedProminent).tint(.red)
+                Button(actionTitle, action: action).buttonStyle(.borderedProminent).tint(.anpinimeAccent)
             }
         }
         .padding(28)

@@ -84,9 +84,9 @@ struct AnimeDetailView: View {
                         .clipped()
                     LinearGradient(
                         stops: [
-                            .init(color: .black.opacity(0.25), location: 0),
-                            .init(color: .black.opacity(0.45), location: 0.45),
-                            .init(color: .black.opacity(0.96), location: 1.0)
+                            .init(color: Color.anpinimeBackground.opacity(0.28), location: 0),
+                            .init(color: Color.anpinimeBackground.opacity(0.50), location: 0.45),
+                            .init(color: Color.anpinimeBackground.opacity(0.98), location: 1.0)
                         ],
                         startPoint: .top,
                         endPoint: .bottom
@@ -175,7 +175,7 @@ struct AnimeDetailView: View {
                     .padding(.vertical, 4)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(.red)
+                .tint(.anpinimeAccent)
 
                 if seasons.count > 1 {
                     Button {
@@ -225,7 +225,7 @@ struct AnimeDetailView: View {
                             .padding(.vertical, 8)
                     }
                     .buttonStyle(.bordered)
-                    .tint(.red)
+                    .tint(.anpinimeAccent)
 
                 case .unavailable(let text):
                     Text(ContentDisplayText.sourceLabels(text))
@@ -299,7 +299,7 @@ struct AnimeDetailView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "wifi.exclamationmark")
                         .font(.title3)
-                        .foregroundColor(.red)
+                        .foregroundColor(.anpinimeAccent)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Không thể tải danh sách tập")
                             .font(.caption.weight(.bold))
@@ -316,7 +316,7 @@ struct AnimeDetailView: View {
                     .font(.caption.weight(.semibold))
                 }
                 .padding(12)
-                .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                .background(Color.anpinimeAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
             }
             .padding(.horizontal, 16)
 
@@ -371,7 +371,7 @@ struct AnimeDetailView: View {
                                 }
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 8)
-                                .background(season == active ? Color.red : Color.secondary.opacity(0.18), in: Capsule())
+                                .background(season == active ? Color.anpinimeAccent : Color.anpinimeElevated, in: Capsule())
                                 .foregroundColor(.white)
                             }
                             .buttonStyle(.plain)
@@ -389,7 +389,7 @@ struct AnimeDetailView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
-                    .tint(.red)
+                    .tint(.anpinimeAccent)
                     .lineLimit(1)
                 }
             }
@@ -532,11 +532,11 @@ struct ServerPickerSheet: View {
                             HStack(spacing: 14) {
                                 ZStack {
                                     Circle()
-                                        .fill(isSelected ? Color.red.opacity(0.22) : Color.secondary.opacity(0.14))
+                                        .fill(isSelected ? Color.anpinimeAccent.opacity(0.24) : Color.anpinimeElevated)
                                         .frame(width: 44, height: 44)
                                     Image(systemName: server.badge.contains("4K") ? "4k.tv.fill" : (server.name.contains("VIP") ? "bolt.fill" : "server.rack"))
                                         .font(.system(size: 18, weight: .semibold))
-                                        .foregroundColor(isSelected ? .red : .anpinimeAccent)
+                                        .foregroundColor(isSelected ? .anpinimeAccent : .anpinimeWordmarkWhite)
                                 }
 
                                 VStack(alignment: .leading, spacing: 5) {
@@ -549,7 +549,7 @@ struct ServerPickerSheet: View {
                                             .foregroundColor(.anpinimeAccent)
 
                                         if !server.badge.isEmpty {
-                                            Badge(text: ContentDisplayText.sourceLabels(server.badge), color: server.badge.contains("4K") ? .purple : .blue)
+                                            Badge(text: ContentDisplayText.sourceLabels(server.badge), color: server.badge.contains("4K") ? .anpinimeAccent : .anpinimeElevated)
                                         }
                                         if server.count > 1 {
                                             Text("\(server.count) tập")
@@ -569,17 +569,17 @@ struct ServerPickerSheet: View {
                                 HStack(spacing: 4) {
                                     Image(systemName: "play.circle.fill")
                                         .font(.title2)
-                                        .foregroundColor(.red)
+                                        .foregroundColor(.anpinimeAccent)
                                 }
                             }
                             .padding(14)
                             .background(
                                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .fill(isSelected ? Color.red.opacity(0.10) : Color.secondary.opacity(0.10))
+                                    .fill(isSelected ? Color.anpinimeAccent.opacity(0.12) : Color.anpinimeSurface)
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .stroke(isSelected ? Color.red.opacity(0.6) : Color.white.opacity(0.08), lineWidth: 1)
+                                    .stroke(isSelected ? Color.anpinimeAccent.opacity(0.65) : Color.white.opacity(0.08), lineWidth: 1)
                             )
                         }
                         .buttonStyle(.plain)

@@ -19,7 +19,7 @@ struct AnimeScheduleView: View {
             // Day selector pill bar
             daySelectorBar
                 .padding(.vertical, 8)
-                .background(Color(white: 0.08))
+                .background(Color.anpinimeSurface)
 
             Divider()
             Text("Giờ theo website nguồn").font(.caption2).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14)
@@ -127,7 +127,7 @@ struct AnimeScheduleView: View {
 
                                 if isToday {
                                     Circle()
-                                        .fill(isSelected ? Color.white : Color.red)
+                                        .fill(isSelected ? Color.white : Color.anpinimeAccent)
                                         .frame(width: 5, height: 5)
                                 }
                             }
@@ -145,7 +145,7 @@ struct AnimeScheduleView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
                         .background(
-                            isSelected ? Color.red : Color.secondary.opacity(0.14),
+                            isSelected ? Color.anpinimeAccent : Color.secondary.opacity(0.14),
                             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                         )
                         .foregroundColor(isSelected ? .white : .primary)
@@ -244,7 +244,7 @@ struct AnimeScheduleView: View {
                                 .font(.system(size: 11, weight: .bold))
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
-                                .background(Color.red.opacity(0.9), in: RoundedRectangle(cornerRadius: 6))
+                                .background(Color.anpinimeAccent.opacity(0.92), in: RoundedRectangle(cornerRadius: 6))
                                 .foregroundColor(.white)
                                 .padding(6)
                         }

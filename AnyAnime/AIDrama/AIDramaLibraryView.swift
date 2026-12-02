@@ -119,7 +119,7 @@ private struct AIDramaSettingsView: View {
                     Image(systemName: "sparkles.tv").font(.largeTitle).foregroundColor(.anpinimeAccent)
                     VStack(alignment: .leading, spacing: 5) {
                         Text("Phim AI").font(.title2.bold())
-                        Text("AnPinime").font(.subheadline).foregroundColor(.secondary)
+                        AnPinimeWordmark(size: 15)
                     }
                 }.padding(.vertical, 10)
                 Button(action: onChooseLibrary) { Label("Đổi thư viện", systemImage: "square.stack") }

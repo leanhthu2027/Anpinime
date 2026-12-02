@@ -1,8 +1,8 @@
 import SwiftUI
 
 enum AIDramaTheme {
-    static let background = Color(red: 0.035, green: 0.025, blue: 0.075)
-    static let surface = Color(red: 0.085, green: 0.065, blue: 0.14)
+    static let background = Color.anpinimeBackground
+    static let surface = Color.anpinimeSurface
 }
 
 struct AIDramaArtwork: View {

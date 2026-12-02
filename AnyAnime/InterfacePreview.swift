@@ -13,7 +13,7 @@ struct InterfacePreview: View {
         } else if Self.mode == "intro" {
             IntroVideoView(finished: {}).ignoresSafeArea()
         } else if Self.mode == "switch" {
-            LibraryTransition(from: "AppLogo", to: "MovieLogo", intro: false)
+            LibraryTransition(from: "ANIME", to: "ĐIỆN ẢNH", intro: false)
         } else if Self.mode == "movie-search-hit" {
             MovieSearchHitPreview()
         } else if Self.mode == "movies" {
