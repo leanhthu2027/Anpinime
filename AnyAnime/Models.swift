@@ -56,6 +56,8 @@ struct NativeStream {
     let headers: [String: String]
     let captions: [RemoteCaption]
     var label: String = ""
+    var hlsPlaylistQuery: [String: String] = [:]
+    var hlsSegmentOrigin: URL? = nil
 }
 
 struct ResolvedPlayback {
@@ -66,6 +68,8 @@ struct ResolvedPlayback {
     var nativeFallbacks: [NativeStream] = []
     var captions: [RemoteCaption] = []
     var label: String = ""
+    var hlsPlaylistQuery: [String: String] = [:]
+    var hlsSegmentOrigin: URL? = nil
 }
 
 struct PlaybackChoice: Identifiable, Hashable {

@@ -7,7 +7,7 @@ actor DomainResolver {
     static let shared = DomainResolver()
     private let shortLink = URL(string: "https://bit.ly/animevietsubtv")!
     // These hosts are advertised by the source or were its known shortlink destination.
-    private let fallbacks = ["https://animevietsub.news/", "https://animevietsub.xyz/", "https://animevietsub.fan/", "https://animevietsub.bio/", "https://animevietsub.vip/", "https://animevietsub.sale/"]
+    private let fallbacks = ["https://animevietsub.zone/", "https://animevietsub.news/", "https://animevietsub.xyz/", "https://animevietsub.fan/", "https://animevietsub.bio/", "https://animevietsub.vip/", "https://animevietsub.sale/"]
     private let cacheKey = "AnyAnime.VerifiedBaseURL.v2"
     private let oldCacheKey = "AnyAnime.ResolvedBaseURL"
     private let cacheDateKey = "AnyAnime.VerifiedBaseURL.updatedAt"

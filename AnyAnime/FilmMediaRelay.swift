@@ -20,6 +20,8 @@ final class FilmMediaRelay {
     private let headers: [String: String]
     private let preserveMediaExtensions: Bool
     private let transportStreamEnvelope: Bool
+    private let playlistQuery: [String: String]
+    private let segmentOrigin: URL?
     private let secret = UUID().uuidString
     private let queue = DispatchQueue(label: "AnPinime.FilmMediaRelay")
     private let session: URLSession
@@ -29,14 +31,19 @@ final class FilmMediaRelay {
     private var urls: [String: URL] = [:]
     private var identifiers: [URL: String] = [:]
     private var syntheticManifests: [String: (text: String, baseURL: URL)] = [:]
+    private var stripRefererHosts = Set<String>()
     private var connections: [UUID: NWConnection] = [:]
     private var requests: [UUID: Task<Void, Never>] = [:]
     private let mediaCache = NSCache<NSURL, NSData>()
 
-    init(origin: URL, headers: [String: String], preserveMediaExtensions: Bool = false, useSharedCookies: Bool = true, transportStreamEnvelope: Bool = false) {
+    init(origin: URL, headers: [String: String], preserveMediaExtensions: Bool = false,
+         useSharedCookies: Bool = true, transportStreamEnvelope: Bool = false,
+         playlistQuery: [String: String] = [:], segmentOrigin: URL? = nil) {
         self.origin = origin; self.headers = headers
         self.preserveMediaExtensions = preserveMediaExtensions
         self.transportStreamEnvelope = transportStreamEnvelope
+        self.playlistQuery = playlistQuery
+        self.segmentOrigin = segmentOrigin
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = useSharedCookies ? .shared : nil
         config.httpShouldSetCookies = useSharedCookies
@@ -100,20 +107,42 @@ final class FilmMediaRelay {
         connections.removeAll()
         session.invalidateAndCancel()
         mediaCache.removeAllObjects()
-        urls.removeAll(); identifiers.removeAll(); syntheticManifests.removeAll()
+        urls.removeAll(); identifiers.removeAll(); syntheticManifests.removeAll(); stripRefererHosts.removeAll()
+    }
+
+    private func rewrittenUpstreamURL(_ url: URL, hint: String?) -> URL {
+        if hint == "m3u8", !playlistQuery.isEmpty,
+           var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            var items = comps.queryItems ?? []
+            for (name, value) in playlistQuery.sorted(by: { $0.key < $1.key }) {
+                items.removeAll { $0.name == name }
+                items.append(URLQueryItem(name: name, value: value))
+            }
+            comps.queryItems = items
+            if let updated = comps.url { return updated }
+        }
+        if (hint == "ts" || hint == "mp4"), let segmentOrigin,
+           var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            comps.scheme = segmentOrigin.scheme
+            comps.host = segmentOrigin.host
+            comps.port = segmentOrigin.port
+            if let updated = comps.url { return updated }
+        }
+        return url
     }
 
     private func localURL(_ url: URL, hint: String? = nil) -> URL {
-        if let key = identifiers[url] { return endpoint!.appendingPathComponent(key) }
-        var suffix = preserveMediaExtensions ? Phim4KRelayNaming.suffix(for: url, transportStreamEnvelope: transportStreamEnvelope)
-            : (url.pathExtension == "m3u8" || url.path.hasSuffix("/stream/hls") ? "m3u8" : "bin")
+        let targetURL = rewrittenUpstreamURL(url, hint: hint)
+        if let key = identifiers[targetURL] { return endpoint!.appendingPathComponent(key) }
+        var suffix = preserveMediaExtensions ? Phim4KRelayNaming.suffix(for: targetURL, transportStreamEnvelope: transportStreamEnvelope)
+            : (targetURL.pathExtension == "m3u8" || targetURL.path.hasSuffix("/stream/hls") ? "m3u8" : "bin")
         if hint == "m3u8" && suffix != "m3u8" {
             suffix = "m3u8"
         } else if transportStreamEnvelope, let hint, suffix == "bin" {
             suffix = hint
         }
         let key = "\(secret)/\(UUID().uuidString).\(suffix)"
-        identifiers[url] = key; urls[key] = url
+        identifiers[targetURL] = key; urls[key] = targetURL
         return endpoint!.appendingPathComponent(key)
     }
 
@@ -163,19 +192,46 @@ final class FilmMediaRelay {
             send(id, status: 404, body: Data()); return
         }
         do {
-            var request = URLRequest(url: url)
-            for (name, value) in headers where name != "X-StreamC-Hash" && (name != "X-F4K-PT" || url.host == origin.host) {
-                request.setValue(value, forHTTPHeaderField: name)
+            let hostKey = url.host?.lowercased() ?? ""
+            func buildRequest(includeOriginHeaders: Bool) -> URLRequest {
+                var request = URLRequest(url: url)
+                for (name, value) in headers where name != "X-StreamC-Hash" && (name != "X-F4K-PT" || url.host == origin.host) {
+                    let lower = name.lowercased()
+                    if !includeOriginHeaders && (lower == "origin" || lower == "referer") { continue }
+                    request.setValue(value, forHTTPHeaderField: name)
+                }
+                return request
             }
             // Range is applied AFTER removing the envelope, never to wrapped upstream bytes.
-            let data: Data, response: URLResponse
+            var data: Data
+            var response: URLResponse
             if let cached = mediaCache.object(forKey: url as NSURL) {
                 data = cached as Data
                 response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
             } else {
-                (data, response) = try await session.data(for: request)
+                let useOrigin = !stripRefererHosts.contains(hostKey)
+                let (fetchedData, fetchedResp) = try await session.data(for: buildRequest(includeOriginHeaders: useOrigin))
+                if useOrigin,
+                   let httpResp = fetchedResp as? HTTPURLResponse,
+                   (httpResp.statusCode == 401 || httpResp.statusCode == 403),
+                   headers.keys.contains(where: { let l = $0.lowercased(); return l == "origin" || l == "referer" }) {
+                    let (retryData, retryResp) = try await session.data(for: buildRequest(includeOriginHeaders: false))
+                    if let retryHTTP = retryResp as? HTTPURLResponse, (200..<300).contains(retryHTTP.statusCode) {
+                        if !hostKey.isEmpty { stripRefererHosts.insert(hostKey) }
+                        data = retryData
+                        response = retryResp
+                    } else {
+                        data = fetchedData
+                        response = fetchedResp
+                    }
+                } else {
+                    data = fetchedData
+                    response = fetchedResp
+                }
+                let headTrimmed = String(data: data.prefix(48), encoding: .utf8)?
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))) ?? ""
                 if let http = response as? HTTPURLResponse, http.statusCode == 200,
-                   !data.starts(with: Data("#EXTM3U".utf8)), !data.starts(with: Data("#ENC-AESGCM".utf8)),
+                   !headTrimmed.hasPrefix("#EXTM3U"), !headTrimmed.hasPrefix("#ENC-AESGCM"),
                    data.count < 32 * 1024 * 1024 {
                     mediaCache.setObject(data as NSData, forKey: url as NSURL, cost: data.count)
                 }
@@ -193,9 +249,12 @@ final class FilmMediaRelay {
             }
             guard data.count <= 128 * 1024 * 1024 else { send(id, status: 502, body: Data()); return }
             let body: Data, type: String
-            let isPlaylistCandidate = data.starts(with: Data("#EXTM3U".utf8)) || data.starts(with: Data("#ENC-AESGCM".utf8))
+            let prefixText = String(data: data.prefix(64), encoding: .utf8)?
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))) ?? ""
+            let isPlaylistCandidate = prefixText.hasPrefix("#EXTM3U") || prefixText.lowercased().hasPrefix("#enc-aesgcm")
             if isPlaylistCandidate, let rawText = String(data: data, encoding: .utf8) {
-                let text = FilmMediaTransform.unwrapEncryptedM3U8(rawText, videoHash: headers["X-StreamC-Hash"])
+                let cleanedRaw = rawText.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}")))
+                let text = FilmMediaTransform.unwrapEncryptedM3U8(cleanedRaw, videoHash: headers["X-StreamC-Hash"])
                 if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") {
                     if text.contains("#EXT-X-STREAM-INF:") { onQualities?(FilmMediaTransform.qualities(text)) }
                     body = Data(FilmMediaTransform.playlist(text, base: http.url ?? url, mapWithHint: { [self] u, hint in

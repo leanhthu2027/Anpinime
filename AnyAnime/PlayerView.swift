@@ -56,7 +56,7 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
     private var nativeStartedAt = Date()
     private var preparingNative = false
     private var deferredDirectSource: (url: URL, referer: URL)?
-    private var deferredDirectManifest: (manifest: String, referer: URL)?
+    private var deferredDirectManifest: (manifest: String, baseURL: URL, referer: URL)?
     private var nativeFallbackPosition = 0.0
     private var websiteOwnsPlayback = false
     private var webPiPConfigured = false
@@ -355,11 +355,11 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
         guard active, mpvController == nil, playerController == nil else { return }
         if let item = deferredDirectManifest, directWebView != nil {
             deferredDirectManifest = nil
-            startAnimeNativeHandoff(url: nil, manifest: item.manifest, referer: item.referer, fromWebsite: false)
+            startAnimeNativeHandoff(url: nil, manifest: item.manifest, manifestBase: item.baseURL, referer: item.referer, fromWebsite: false)
         } else if let source = deferredDirectSource, directWebView != nil {
             deferredDirectSource = nil
             if episode.source == .anime {
-                startAnimeNativeHandoff(url: source.url, manifest: nil, referer: source.referer, fromWebsite: false)
+                startAnimeNativeHandoff(url: source.url, manifest: nil, manifestBase: nil, referer: source.referer, fromWebsite: false)
             } else {
                 showNativePlayer(url: source.url, referer: source.referer)
             }
@@ -414,7 +414,9 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
                 self.providerIsWeb = resolved.isWeb
                 self.providerWebURL = resolved.webURL
                 if self.episode.source == .miruro {
-                    let primary = NativeStream(url: resolved.url, headers: resolved.headers, captions: resolved.captions, label: resolved.label)
+                    let primary = NativeStream(url: resolved.url, headers: resolved.headers, captions: resolved.captions,
+                                               label: resolved.label, hlsPlaylistQuery: resolved.hlsPlaylistQuery,
+                                               hlsSegmentOrigin: resolved.hlsSegmentOrigin)
                     self.miruroAllStreams = [primary] + resolved.nativeFallbacks
                     self.miruroStreamIndex = 0
                     self.playback.servers = self.miruroAllStreams.enumerated().map { idx, stream in
@@ -494,7 +496,9 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
             guard let self else { return }
             let relay = FilmMediaRelay(origin: stream.url, headers: stream.headers,
                                        preserveMediaExtensions: true, useSharedCookies: false,
-                                       transportStreamEnvelope: true)
+                                       transportStreamEnvelope: true,
+                                       playlistQuery: stream.hlsPlaylistQuery,
+                                       segmentOrigin: stream.hlsSegmentOrigin)
             relay.onQualities = { [weak self] options in
                 guard let self, self.active else { return }
                 if self.playback.qualities != options { self.playback.qualities = options }
@@ -874,7 +878,21 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
             directWebView?.stopLoading(); directWebView?.removeFromSuperview()
             fallbackWebView?.evaluateJavaScript("window.postMessage({type:'AnPinimeCommand',name:'pause',value:0},'*')")
             fallbackWebView?.isHidden = true
-            if canRestoreWebsite, (fallbackWebView != nil || episode.source == .anime) {
+            if episode.source == .miruro {
+                nativeTimer?.invalidate()
+                nativeTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self, weak controller] _ in
+                    Task { @MainActor in
+                        guard let self, let controller, self.active, self.mpvController === controller else { return }
+                        if self.playback.userPaused { self.nativeStartedAt = Date(); return }
+                        if !self.playback.loading, self.playback.currentTime > 0.1 {
+                            self.nativeTimer?.invalidate(); self.nativeTimer = nil
+                        } else if Date().timeIntervalSince(self.nativeStartedAt) > 10 {
+                            self.nativeTimer?.invalidate(); self.nativeTimer = nil
+                            self.recoverMiruroStream(controller)
+                        }
+                    }
+                }
+            } else if canRestoreWebsite, (fallbackWebView != nil || episode.source == .anime) {
                 // This handoff is optional. A URL that worked inside a website may
                 // still need its custom decoder/session. Never strand that browser.
                 nativeTimer?.invalidate()
@@ -1239,12 +1257,45 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
             if fromWebsite, websiteOwnsPlayback { return }
             let referer = details?["referer"].flatMap(URL.init(string:)) ?? message.frameInfo.request.url ?? episodeURL
 
-            if let rawManifest = details?["manifest"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-               rawManifest.hasPrefix("#EXTM3U") {
+            var resolvedManifest: String? = nil
+            var resolvedManifestBase: URL = details?["manifestBase"].flatMap(URL.init(string:)) ?? referer
+            var resolvedVideoURL: URL? = nil
+
+            if let rawPayload = details?["rawPayload"], !rawPayload.isEmpty {
+                switch AnimePayloadDecoder.decodePayload(rawPayload, baseURL: referer) {
+                case .manifest(let text, let base):
+                    resolvedManifest = text
+                    resolvedManifestBase = base
+                case .videoURL(let url):
+                    resolvedVideoURL = url
+                case .iframeURL(let iframeURL):
+                    if !fromWebsite { startFallback(url: iframeURL) }
+                    return
+                case nil:
+                    if !fromWebsite { startFallback() }
+                    return
+                }
+            } else if let dataURI = details?["dataURI"],
+                      let decoded = AnimePayloadDecoder.decodeDataManifest(dataURI) {
+                resolvedManifest = decoded
+            } else if let rawManifest = details?["manifest"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      rawManifest.uppercased().hasPrefix("#EXTM3U") {
+                resolvedManifest = rawManifest
+            } else if let value = message.body as? String ?? details?["url"] {
+                if value.lowercased().hasPrefix("data:"),
+                   let decoded = AnimePayloadDecoder.decodeDataManifest(value) {
+                    resolvedManifest = decoded
+                } else {
+                    resolvedVideoURL = resolvedURL(from: value)
+                }
+            }
+
+            if let rawManifest = resolvedManifest {
                 let sig = "\(rawManifest.count):\(rawManifest.prefix(120))"
                 guard !failedAnimeManifests.contains(sig) else { return }
+                let manifestBase = resolvedManifestBase
                 if UIApplication.shared.applicationState != .active {
-                    if !fromWebsite { deferredDirectManifest = (rawManifest, referer) }
+                    if !fromWebsite { deferredDirectManifest = (rawManifest, manifestBase, referer) }
                     return
                 }
                 preparingNative = true
@@ -1258,17 +1309,16 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
                     guard self.playerController == nil, self.mpvController == nil,
                           !self.playback.pictureInPictureActive, !self.playback.pictureInPicturePending else { return }
                     guard UIApplication.shared.applicationState == .active else {
-                        if !fromWebsite { self.deferredDirectManifest = (rawManifest, referer) }
+                        if !fromWebsite { self.deferredDirectManifest = (rawManifest, manifestBase, referer) }
                         return
                     }
                     for cookie in cookies { HTTPCookieStorage.shared.setCookie(cookie) }
-                    self.startAnimeNativeHandoff(url: nil, manifest: rawManifest, manifestKey: sig, referer: referer, fromWebsite: fromWebsite)
+                    self.startAnimeNativeHandoff(url: nil, manifest: rawManifest, manifestBase: manifestBase, manifestKey: sig, referer: referer, fromWebsite: fromWebsite)
                 }
                 return
             }
 
-            guard let value = message.body as? String ?? details?["url"], let url = resolvedURL(from: value),
-                  !failedNativeSources.contains(url) else { return }
+            guard let url = resolvedVideoURL, !failedNativeSources.contains(url) else { return }
             // Allow AnimeVietsub HLS/MP4 streams discovered in fallbackWebView to hand off to native mpv
             // (enabling full native AVPictureInPictureController PiP); if mpv fails to decode,
             // restoreWebsiteAfterNativeFailure cleanly restores WebKit playback.
@@ -1292,7 +1342,7 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
                 }
                 for cookie in cookies { HTTPCookieStorage.shared.setCookie(cookie) }
                 if self.episode.source == .anime {
-                    self.startAnimeNativeHandoff(url: url, manifest: nil, manifestKey: nil, referer: referer, fromWebsite: fromWebsite)
+                    self.startAnimeNativeHandoff(url: url, manifest: nil, manifestBase: nil, manifestKey: nil, referer: referer, fromWebsite: fromWebsite)
                 } else {
                     self.showNativePlayer(url: url, referer: referer)
                 }
@@ -1377,7 +1427,7 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
         }
     }
 
-    private func startAnimeNativeHandoff(url: URL?, manifest: String?, manifestKey: String? = nil, referer: URL, fromWebsite: Bool) {
+    private func startAnimeNativeHandoff(url: URL?, manifest: String?, manifestBase: URL? = nil, manifestKey: String? = nil, referer: URL, fromWebsite: Bool) {
         guard active, playerController == nil, mpvController == nil,
               !playback.pictureInPictureActive, !playback.pictureInPicturePending else { return }
         let isDirectFile = url.map { ["mp4", "m4v", "mkv", "webm"].contains($0.pathExtension.lowercased()) } ?? false
@@ -1395,6 +1445,7 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
         animeRelayTask?.cancel()
         filmRelay?.stop()
         filmRelay = nil
+        let effectiveBase = manifestBase ?? referer
         let relay = FilmMediaRelay(origin: referer, headers: animeHeaders,
                                    preserveMediaExtensions: true, useSharedCookies: true,
                                    transportStreamEnvelope: true)
@@ -1408,7 +1459,7 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
             do {
                 let localURL: URL
                 if let manifest {
-                    localURL = try await relay.start(manifest: manifest, baseURL: referer)
+                    localURL = try await relay.start(manifest: manifest, baseURL: effectiveBase)
                 } else if let url {
                     localURL = try await relay.start(url)
                 } else {
@@ -1506,41 +1557,10 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
     private func directPlayerHTML(hash64: String, film64: String, key64: String) -> String {
         """
         <!doctype html><html><head><meta name="viewport" content="width=device-width"><style>body{background:#000}</style>
-        <script src="/js/pako.min.js"></script></head><body><script>
-        function bytes(s){return Uint8Array.from(atob(s),c=>c.charCodeAt(0));}
-        function source(data){
-          function item(v){
-            if(Array.isArray(v))return item(v[0]);
-            return typeof v==='string'?v:(v&&(v.file||v.src||v.url));
-          }
-          try {
-            var j=JSON.parse(data), first=j.sources&&j.sources[0], nested=j.player&&j.player.sources&&j.player.sources[0];
-            var direct=item(first)||item(nested)||item(j.data)||item(j.link)||item(j.file)||item(j.url);
-            if(direct)return {kind:/\\.(?:m3u8|mp4)(?:$|[?#])/i.test(direct)||/\\/hls\\b/i.test(direct)?'video':'iframe',url:direct};
-          } catch(e) {}
-          var doc=new DOMParser().parseFromString(data,'text/html');
-          var media=doc.querySelector('video[src],source[src]');
-          if(media)return {kind:'video',url:media.getAttribute('src')};
-          var frame=doc.querySelector('iframe[src]');
-          if(frame)return {kind:'iframe',url:frame.getAttribute('src')};
-          var normalized=data.replace(/\\\\\\//g,'/');
-          var m=normalized.match(/https?:\\/\\/[^\\s\"'<>]+\\.(?:m3u8|mp4)(?:[^\\s\"'<>]*)?/i);
-          if(m)return {kind:'video',url:m[0]};
-          var u=normalized.match(/https?:\\/\\/[^\\s\"'<>]+/i);
-          return u&&{kind:'iframe',url:u[0]};
-        }
-        async function decryptPayload(encrypted, keyText){
-          var digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(keyText));
-          var key=await crypto.subtle.importKey('raw',digest,{name:'AES-CBC'},false,['decrypt']);
-          var clean=encrypted.replace(/-/g,'+').replace(/_/g,'/'); while(clean.length%4)clean+='=';
-          var raw=bytes(clean);
-          var clear=await crypto.subtle.decrypt({name:'AES-CBC',iv:raw.slice(0,16)},key,raw.slice(16));
-          try{return pako.inflateRaw(new Uint8Array(clear),{to:'string'});}catch(e){return new TextDecoder().decode(clear);}
-        }
+        </head><body><script>
         async function start(){
           try {
-            if(typeof pako==='undefined'){await new Promise((ok,no)=>{var s=document.createElement('script');s.src='https://cdnjs.cloudflare.com/ajax/libs/pako/2.1.0/pako.min.js';s.onload=ok;s.onerror=no;document.head.appendChild(s);});}
-            var hash=atob('\(hash64)'), id=atob('\(film64)'), defaultKey=atob('\(key64)');
+            var hash=atob('\(hash64)'), id=atob('\(film64)');
             var endpoints=['/ajax/player?v=2019a','/ajax/player'];
             var value='', ok=false, lastStatus=0;
             for(var i=0;i<endpoints.length;i++){
@@ -1550,50 +1570,15 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
               if(response.ok){ value=await response.text(); if(value&&value.trim()){ ok=true; break; } }
             }
             if(!ok) throw Error('HTTP '+lastStatus);
-            var text=value, encrypted='', extraKey='';
-            function extractCandidate(v){
-              if(Array.isArray(v))return extractCandidate(v[0]);
-              if(v&&typeof v==='object')return extractCandidate(v.file||v.src||v.url||v.data);
-              return typeof v==='string'?v:'';
-            }
-            try {
-              var json=JSON.parse(value);
-              if(json.playTech&&typeof json.playTech==='string')extraKey=json.playTech;
-              var candidate=extractCandidate(json.data)||extractCandidate(json.link)||extractCandidate(json.html);
-              if(typeof candidate==='string'&&candidate&&!/^https?:\\/\\//i.test(candidate.trim())&&!/^\\s*[\\[{<]/.test(candidate)&&!/^\\s*#EXTM3U/i.test(candidate)){
-                encrypted=candidate.trim();
-              }
-            } catch(e) {
-              if(!/^https?:\\/\\//i.test(value.trim())&&!/^\\s*[\\[{<]/.test(value)&&!/^\\s*#EXTM3U/i.test(value)) encrypted=value.trim();
-            }
-            if(encrypted){
-              var keys=(extraKey&&extraKey!==defaultKey)?[defaultKey,extraKey]:[defaultKey];
-              var decrypted=null;
-              for(var k=0;k<keys.length;k++){
-                try{ decrypted=await decryptPayload(encrypted,keys[k]); break; }catch(e){}
-              }
-              if(decrypted) text=decrypted;
-            }
-            var trimmed=String(text||'').trim();
-            if(/^#EXTM3U/i.test(trimmed)){
-              window.webkit.messageHandlers.videoFound.postMessage({manifest:trimmed,referer:location.href});
-              return;
-            }
-            var found=source(text); if(!found||!found.url) throw Error('Không tìm thấy nguồn video');
-            var absolute=new URL(found.url,location.href).href;
-            if(found.kind==='video'){
-              window.webkit.messageHandlers.videoFound.postMessage({url:absolute,referer:location.href});
-            }else{
-              window.webkit.messageHandlers.iframeFound.postMessage(absolute);
-            }
+            // Send raw response to native Swift AnimePayloadDecoder (CommonCrypto AES-256-CBC + raw DEFLATE)
+            // so decryption never depends on remote pako.min.js or WebCrypto.
+            window.webkit.messageHandlers.videoFound.postMessage({rawPayload:value,referer:location.href});
           } catch(e) {
             var detail=(e&&e.message)||String(e);
             document.title='ERROR:'+detail;
             window.webkit.messageHandlers.playerError.postMessage(detail);
           }
         }
-        // The local script tag is blocking: pako is ready here, or start() immediately
-        // loads the CDN fallback. Polling for three seconds only slowed failure recovery.
         start();
         </script></body></html>
         """
@@ -1643,34 +1628,102 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
           var animeStartPending=!!(animeContext&&typeof animeContext.episodeID==='string'&&animeContext.episodeID);
           var animeResumeActions=new WeakSet();
           var reportedManifests={};
-          if(animeContext&&animeContext.episodeID&&typeof URL!=='undefined'&&typeof URL.createObjectURL==='function'&&!URL.__anpinimeManifestHook){
-            URL.__anpinimeManifestHook=true;
-            var origCreateObjectURL=URL.createObjectURL.bind(URL);
-            URL.createObjectURL=function(obj){
-              var result=origCreateObjectURL(obj);
-              try{
-                if(obj instanceof Blob&&obj.size>20&&obj.size<4*1024*1024){
-                  var inspect=function(txt){
-                    var trimmed=String(txt||'').trim();
-                    if(/^#EXTM3U/i.test(trimmed)){
-                      var key=trimmed.length+':'+trimmed.slice(0,120);
-                      if(!reportedManifests[key]){
-                        reportedManifests[key]=true;
-                        try{window.webkit.messageHandlers.videoFound.postMessage({manifest:trimmed,referer:location.href});}catch(e){}
-                      }
+          var reportedRawPayloads={};
+          function reportAnimeManifest(txt, baseUrl){
+            var trimmed=String(txt||'').trim();
+            if(!/^#EXTM3U/i.test(trimmed))return;
+            var key=trimmed.length+':'+trimmed.slice(0,120);
+            if(reportedManifests[key])return;
+            reportedManifests[key]=true;
+            try{window.webkit.messageHandlers.videoFound.postMessage({manifest:trimmed,manifestBase:baseUrl||location.href,referer:location.href});}catch(e){}
+          }
+          function reportAnimeRawPayload(txt){
+            var trimmed=String(txt||'').trim();
+            if(!trimmed||trimmed.length<20)return;
+            var key=trimmed.length+':'+trimmed.slice(0,80);
+            if(reportedRawPayloads[key])return;
+            reportedRawPayloads[key]=true;
+            try{window.webkit.messageHandlers.videoFound.postMessage({rawPayload:trimmed,referer:location.href});}catch(e){}
+          }
+          function reportAnimeDataURI(uri){
+            var s=String(uri||'').trim();
+            if(!/^data:[^,]*mpegurl/i.test(s))return;
+            var key='data:'+s.length+':'+s.slice(0,80);
+            if(reportedManifests[key])return;
+            reportedManifests[key]=true;
+            try{window.webkit.messageHandlers.videoFound.postMessage({dataURI:s,referer:location.href});}catch(e){}
+          }
+          if(animeContext&&animeContext.episodeID){
+            if(typeof URL!=='undefined'&&typeof URL.createObjectURL==='function'&&!URL.__anpinimeManifestHook){
+              URL.__anpinimeManifestHook=true;
+              var origCreateObjectURL=URL.createObjectURL.bind(URL);
+              URL.createObjectURL=function(obj){
+                var result=origCreateObjectURL(obj);
+                try{
+                  if(obj instanceof Blob&&obj.size>20&&obj.size<4*1024*1024){
+                    if(typeof obj.text==='function'){
+                      obj.text().then(function(t){reportAnimeManifest(t,location.href);}).catch(function(){});
+                    }else if(typeof FileReader!=='undefined'){
+                      var fr=new FileReader();
+                      fr.onload=function(){reportAnimeManifest(fr.result,location.href);};
+                      fr.readAsText(obj);
                     }
-                  };
-                  if(typeof obj.text==='function'){
-                    obj.text().then(inspect).catch(function(){});
-                  }else if(typeof FileReader!=='undefined'){
-                    var fr=new FileReader();
-                    fr.onload=function(){inspect(fr.result);};
-                    fr.readAsText(obj);
                   }
-                }
-              }catch(e){}
-              return result;
-            };
+                }catch(e){}
+                return result;
+              };
+            }
+            if(typeof window.fetch==='function'&&!window.fetch.__anpinimeAnimeHook){
+              var origAnimeFetch=window.fetch.bind(window);
+              var hookedFetch=function(){
+                var reqUrl='';
+                try{var arg0=arguments[0];reqUrl=typeof arg0==='string'?arg0:(arg0&&arg0.url)||'';}catch(e){}
+                return origAnimeFetch.apply(this,arguments).then(function(resp){
+                  try{
+                    var finalUrl=(resp&&resp.url)||reqUrl||'';
+                    var isAjax=/\\/ajax\\/player/i.test(finalUrl)||/\\/ajax\\/player/i.test(reqUrl);
+                    var ct=String((resp&&resp.headers&&resp.headers.get&&resp.headers.get('content-type'))||'').toLowerCase();
+                    var looksPlaylist=!/\\.(?:ts|m4s|mp4|png|jpg|jpeg|webp|woff2?|css|svg)(?:$|[?#])/i.test(finalUrl)&&(/\\.m3u8(?:$|[?#])|\\/hls\\b|playlist|mpegurl/i.test(finalUrl)||ct.indexOf('mpegurl')>=0||ct.indexOf('json')>=0||ct.indexOf('text/plain')>=0);
+                    if(resp&&resp.ok&&(isAjax||looksPlaylist)&&!adURL(finalUrl)){
+                      resp.clone().text().then(function(txt){
+                        if(isAjax)reportAnimeRawPayload(txt);
+                        else reportAnimeManifest(txt,finalUrl||location.href);
+                      }).catch(function(){});
+                    }
+                  }catch(e){}
+                  return resp;
+                });
+              };
+              hookedFetch.__anpinimeAnimeHook=true;
+              window.fetch=hookedFetch;
+            }
+            if(typeof XMLHttpRequest!=='undefined'&&!XMLHttpRequest.prototype.__anpinimeAnimeHook){
+              XMLHttpRequest.prototype.__anpinimeAnimeHook=true;
+              var origXHROpen=XMLHttpRequest.prototype.open;
+              var origXHRSend=XMLHttpRequest.prototype.send;
+              XMLHttpRequest.prototype.open=function(method,url){
+                try{this.__aaReqUrl=String(url||'');}catch(e){}
+                return origXHROpen.apply(this,arguments);
+              };
+              XMLHttpRequest.prototype.send=function(){
+                try{
+                  this.addEventListener('load',function(){
+                    try{
+                      if(this.status<200||this.status>=300)return;
+                      var finalUrl=this.responseURL||this.__aaReqUrl||'';
+                      if(adURL(finalUrl))return;
+                      var isAjax=/\\/ajax\\/player/i.test(finalUrl)||/\\/ajax\\/player/i.test(this.__aaReqUrl||'');
+                      if(this.responseType&&this.responseType!==''&&this.responseType!=='text')return;
+                      var txt=String(this.responseText||'');
+                      if(!txt)return;
+                      if(isAjax)reportAnimeRawPayload(txt);
+                      else if(/^\\s*#EXTM3U/i.test(txt))reportAnimeManifest(txt,finalUrl||location.href);
+                    }catch(e){}
+                  });
+                }catch(e){}
+                return origXHRSend.apply(this,arguments);
+              };
+            }
           }
           function initializeAnimePosition(v){
             if(!animeStartPending||!v||v.readyState<1||isAdvertisement(v)||pipActive(v)||pipPending(v))return;
@@ -1757,6 +1810,11 @@ final class AnimePlayerViewController: UIViewController, WKNavigationDelegate, W
           function reportSource(v){
             if(needsWebsiteDecoder()||pipActive(v)||pipPending(v))return;
             var s=contentURL(v),provenance=s===mediaURL(v)&&v.readyState>=2&&v.videoWidth>0?'media':'playlist';
+            if(animeContext&&animeContext.episodeID){
+              var raw=mediaURL(v);
+              if(/^data:[^,]*mpegurl/i.test(raw))reportAnimeDataURI(raw);
+              if(/^data:[^,]*mpegurl/i.test(s))reportAnimeDataURI(s);
+            }
             if(/^https?:/i.test(s)&&(!reportedSources[s]||(reportedSources[s]==='playlist'&&provenance==='media'))){reportedSources[s]=provenance;send('videoFound',{url:s,referer:location.href,provenance:provenance});}
           }
           function tryPlay(v){

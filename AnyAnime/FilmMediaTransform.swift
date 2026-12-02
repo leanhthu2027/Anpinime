@@ -41,21 +41,32 @@ enum FilmMediaTransform {
                     }
                 }
                 if kind == Data("IEND".utf8) {
-                    return end < data.count ? data.subdata(in: end..<data.count) : data
+                    if end < data.count {
+                        return data.subdata(in: end..<data.count)
+                    }
+                    break
                 }
                 offset = end
             }
-            return data
         }
-        // Unwrap non-PNG fake image/HTML envelopes (JPEG/GIF/BMP/WebP prefix) preceding MPEG-TS packets.
-        if data.first != 0x47, data.count >= 188 * 3 + 4 {
-            let isFakeImage = (data[0] == 0xFF && data[1] == 0xD8)
-                || data.starts(with: Data("GIF8".utf8))
-                || data.starts(with: Data("BM".utf8))
-                || data.starts(with: Data("RIFF".utf8))
-            if isFakeImage {
-                let limit = min(2048, data.count - 188 * 3)
-                for off in 1..<limit where data[off] == 0x47 && data[off + 188] == 0x47 && data[off + 376] == 0x47 {
+        // Unwrap fake image/HTML/custom prefixes preceding raw MPEG-TS packets (4 consecutive 0x47 sync bytes spaced 188B).
+        if data.first != 0x47, data.count >= 188 * 4 + 4 {
+            let isProtectedContainer: Bool = {
+                if data.starts(with: Data("#EXTM3U".utf8)) || data.starts(with: Data("WEBVTT".utf8)) { return true }
+                if data.count >= 8 {
+                    let box = data.subdata(in: 4..<8)
+                    if box == Data("ftyp".utf8) || box == Data("moov".utf8) || box == Data("moof".utf8) || box == Data("styp".utf8) {
+                        return true
+                    }
+                }
+                return false
+            }()
+            if !isProtectedContainer {
+                let limit = min(65_536, data.count - 188 * 4)
+                for off in 1..<limit where data[off] == 0x47
+                    && data[off + 188] == 0x47
+                    && data[off + 376] == 0x47
+                    && data[off + 564] == 0x47 {
                     return data.subdata(in: off..<data.count)
                 }
             }
